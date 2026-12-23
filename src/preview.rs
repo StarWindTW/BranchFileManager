@@ -38,7 +38,8 @@ pub fn document(path: &Path) -> Result<Document, String> {
             }
             String::from_utf8_lossy(&out.stdout).into_owned()
         }
-        "txt" | "md" | "json" | "csv" | "rs" | "toml" | "log" | "xml" | "yaml" | "yml" => {
+        "txt" | "md" | "markdown" | "js" | "mjs" | "cjs" | "css" | "html" | "htm" | "ts"
+        | "jsx" | "tsx" | "json" | "csv" | "rs" | "toml" | "log" | "xml" | "yaml" | "yml" => {
             let raw = fs::read_to_string(path).map_err(|_| "無法讀取，請確認為 UTF-8 文字")?;
             let raw = raw.trim_start_matches('\u{feff}');
             if ext == "json" {

@@ -1,6 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod icons;
+mod media;
 mod preview;
+mod reader;
+mod search;
 mod tree;
 #[cfg(windows)]
 mod win;
@@ -13,11 +16,12 @@ use gpui_kit::{
 use std::{io, path::PathBuf, time::Instant};
 use tree::{Node, PAGE};
 
-const INK: u32 = 0x172e2b;
-const ACCENT: u32 = 0x087862;
-const GRAY: u32 = 0x536c68;
-const LINE: u32 = 0xd6e1dd;
+const INK: u32 = 0x162642;
+const ACCENT: u32 = 0x2563eb;
+const GRAY: u32 = 0x506480;
+const LINE: u32 = 0xd7e2f2;
 const COLORS: [u32; 5] = [0x649edb, 0x50b3a0, 0xe79759, 0x9484db, 0xdc769c];
+const STRIDE: f32 = 344.;
 const W: f32 = 264.;
 const RADIUS: f32 = 14.;
 const H: f32 = 56.;
@@ -105,6 +109,7 @@ fn layout(
 const TINT: [u32; 5] = [0x72b7ff, 0x52d4ac, 0xffab53, 0xa48aff, 0xff88ac];
 #[derive(Clone, Copy)]
 enum Edit {
+    Delete,
     Rename,
     Text(Option<usize>),
     New { file: bool, inside: bool },
@@ -112,6 +117,7 @@ enum Edit {
 impl Edit {
     fn label(self) -> &'static str {
         match self {
+            Self::Delete => "刪除檔案",
             Self::Rename => "重新命名",
             Self::Text(None) => "新增文字",
             Self::Text(Some(_)) => "編輯文字",
@@ -136,6 +142,12 @@ impl Edit {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    Search,
+    CloseSearch,
+    SearchBody,
+    Theme,
+    Turn(isize),
+    Play,
     Edit(Edit),
     Refresh,
     Open,
@@ -150,9 +162,11 @@ enum Action {
     Page(isize),
 }
 struct Preview {
+    path: PathBuf,
     title: String,
-    body: SharedString,
-    gutter: Option<(SharedString, usize)>,
+    view: media::View,
+    page: usize,
+    lines: reader::Lines,
     id: usize,
 }
 struct Slide {
@@ -173,6 +187,8 @@ impl Slide {
 }
 
 struct Manager {
+    search: Option<search::Search>,
+    dark: bool,
     root: Node,
     selected: Vec<usize>,
     zoom: f32,
@@ -198,6 +214,9 @@ fn zoom_at(offset: &mut Point<Pixels>, zoom: &mut f32, delta: f32, anchor: Point
     }
     *offset = anchor + (*offset - anchor) * (next / *zoom);
     *zoom = next;
+}
+fn map_pivot(depth: f32, center_x: Pixels) -> Pixels {
+    px((depth * STRIDE + W) / 2.).min((center_x - px(24.)).max(px(0.)))
 }
 fn map_height(w: &Window) -> Pixels {
     w.viewport_size().height
@@ -237,25 +256,31 @@ impl Manager {
     }
     fn show(&mut self, cx: &mut Context<Self>) {
         let n = self.root.get(&self.selected);
-        let path = n.path.clone();
+        self.load_preview(n.path.clone(), n.name(), 0, cx);
+    }
+    fn load_preview(&mut self, path: PathBuf, title: String, page: usize, cx: &mut Context<Self>) {
         self.serial += 1;
         let id = self.serial;
         self.preview = Some(Preview {
-            title: n.name(),
-            body: "讀取中…".into(),
-            gutter: None,
+            path: path.clone(),
+            title,
+            page,
+            lines: Default::default(),
+            view: media::View::Message("讀取中…".into()),
             id,
         });
         self.slide_to(true);
-        let job = cx.background_spawn(async move { preview::document(&path) });
+        let job = cx.background_spawn(async move {
+            media::load(&path, page).unwrap_or_else(media::View::Message)
+        });
         cx.spawn(async move |this, cx| {
-            let preview::Document { body, gutter } = job
-                .await
-                .unwrap_or_else(|body| preview::Document { body, gutter: None });
+            let view = job.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(p) = this.preview.as_mut().filter(|p| p.id == id) {
-                    p.body = body.into();
-                    p.gutter = gutter.map(|(g, n)| (g.into(), n));
+                    if let media::View::Text(doc) = &view {
+                        p.lines = reader::Lines::new(doc);
+                    }
+                    p.view = view;
                     cx.notify();
                 }
             });
@@ -267,6 +292,41 @@ impl Manager {
         self.menu = None;
         let n = self.root.get(&self.selected);
         match a {
+            Action::Search => self.open_search(w, cx),
+            Action::CloseSearch => self.search = None,
+            Action::SearchBody => {
+                if let Some(s) = &mut self.search {
+                    s.body = !s.body;
+                    self.query(cx);
+                }
+            }
+            Action::Theme => {
+                self.dark = !self.dark;
+                reader::theme(self.dark, cx);
+            }
+            Action::Turn(d) => {
+                if let Some(p) = &self.preview {
+                    self.load_preview(
+                        p.path.clone(),
+                        p.title.clone(),
+                        p.page.saturating_add_signed(d),
+                        cx,
+                    );
+                }
+            }
+            Action::Play => {
+                if let Some(p) = &mut self.preview
+                    && let media::View::Movie(v) = &mut p.view
+                {
+                    if v.ended {
+                        let path = p.path.clone();
+                        let title = p.title.clone();
+                        self.load_preview(path, title, 0, cx);
+                    } else {
+                        v.paused = !v.paused;
+                    }
+                }
+            }
             Action::Preview => self.show(cx),
             Action::Close => self.slide_to(false),
             Action::SaveWorkspace => {
@@ -296,7 +356,15 @@ impl Manager {
                 }
             }
             Action::Edit(mode) => {
+                if matches!(mode, Edit::Delete) {
+                    if n.folder || self.selected.is_empty() {
+                        return Err(io::Error::other("僅能刪除一般檔案"));
+                    }
+                    self.editing = Some(mode);
+                    return Ok(());
+                }
                 let value = match mode {
+                    Edit::Delete => unreachable!(),
                     Edit::Rename => n.name(),
                     Edit::Text(i) => i.map(|i| n.notes[i].clone()).unwrap_or_default(),
                     Edit::New { .. } => String::new(),
@@ -309,6 +377,23 @@ impl Manager {
             }
             Action::Cancel => self.editing = None,
             Action::Save => {
+                if matches!(self.editing, Some(Edit::Delete)) {
+                    let (&index, parent) = self
+                        .selected
+                        .split_last()
+                        .ok_or_else(|| io::Error::other("無法刪除根目錄"))?;
+                    let close = self.preview.as_ref().is_some_and(|p| p.path == n.path);
+                    self.root
+                        .get_mut(parent)
+                        .delete_file(index, tree::recycle)?;
+                    self.selected.pop();
+                    self.editing = None;
+                    if close {
+                        self.slide_to(false);
+                    }
+                    self.message = "已刪除檔案".into();
+                    return Ok(());
+                }
                 let value = self.input.read(cx).value();
                 let mode = self.editing.unwrap();
                 if let Edit::Text(i) = mode {
@@ -349,7 +434,15 @@ impl Manager {
         Ok(())
     }
     fn button(&self, label: &'static str, a: Action, cx: &Context<Self>) -> impl IntoElement {
-        let primary = matches!(a, Action::Save);
+        let reader::Palette {
+            ink,
+            control,
+            hover_bg,
+            ..
+        } = reader::palette(self.dark);
+        let primary = matches!(a, Action::Save | Action::Search)
+            || (matches!(a, Action::SearchBody) && self.search.as_ref().is_some_and(|s| s.body));
+        let danger = primary && matches!(self.editing, Some(Edit::Delete));
         div()
             .id(label)
             .flex()
@@ -359,15 +452,29 @@ impl Manager {
             .px_3()
             .rounded_lg()
             .cursor_pointer()
-            .bg(rgb(if primary { ACCENT } else { 0xf2f4f5 }))
-            .text_color(rgb(if primary { 0xffffff } else { INK }))
-            .hover(move |s| s.bg(rgb(if primary { 0x065847 } else { 0xe0ebe8 })))
+            .bg(rgb(if danger {
+                0xb42336
+            } else if primary {
+                ACCENT
+            } else {
+                control
+            }))
+            .text_color(rgb(if primary { 0xffffff } else { ink }))
+            .hover(move |s| {
+                s.bg(rgb(if danger {
+                    0x951c2e
+                } else if primary {
+                    0x1d4ed8
+                } else {
+                    hover_bg
+                }))
+            })
             .when_else(
-                matches!(a, Action::Close),
+                matches!(a, Action::Close | Action::CloseSearch),
                 |d| {
                     d.px_0()
                         .w(px(34.))
-                        .child(svg().data(icons::CLOSE).size(px(19.)).text_color(rgb(INK)))
+                        .child(svg().data(icons::CLOSE).size(px(19.)).text_color(rgb(ink)))
                 },
                 |d| d.child(label),
             )
@@ -379,17 +486,24 @@ impl Manager {
             }))
     }
     fn map(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let reader::Palette {
+            ink,
+            gray,
+            canvas_bg,
+            ..
+        } = reader::palette(self.dark);
+        let dark = self.dark;
         let mut cards = Vec::new();
         let root_y = layout(&self.root, vec![], None, &mut 0., &mut cards);
         let z = self.zoom;
         // Panel and window dimensions only affect the viewport, never node geometry.
         let depth = cards.iter().map(|c| c.x).fold(0., f32::max);
         let card_width = W;
-        let stride = 344.;
-        let width = depth * stride + card_width;
+        let stride = STRIDE;
+
         let center_x = self.map_width(w) / 2.;
         // Keep the root reachable on initial load even in a deeply expanded tree.
-        let pivot = (px(width / 2.)).min((center_x - px(24.)).max(px(0.)));
+        let pivot = map_pivot(depth, center_x);
         let offset = self.offset
             + point(
                 center_x - pivot * z,
@@ -405,7 +519,7 @@ impl Manager {
             .relative()
             .flex_1()
             .overflow_hidden()
-            .bg(rgb(0xf8fafc))
+            .bg(rgb(canvas_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, _| this.drag = Some(e.position)),
@@ -459,7 +573,7 @@ impl Manager {
                                     let alpha = if i % 4 == 0 { 0x21 } else { 0x10 };
                                     window.paint_quad(fill(
                                         Bounds::new(origin + p, sz),
-                                        rgba(0x46688b00 | alpha),
+                                        rgba((if dark { 0xa0c1d800 } else { 0x46688b00 }) | alpha),
                                     ));
                                 }
                                 i += 1;
@@ -506,7 +620,7 @@ impl Manager {
                         .border_l_4()
                         .border_color(rgb(accent))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffcb4499)))
+                        .hover(move |s| s.bg(rgba(if dark { 0xffcb4468 } else { 0xffcb4499 })))
                         .child(
                             div()
                                 .flex_1()
@@ -516,7 +630,7 @@ impl Manager {
                         )
                         .child(
                             div()
-                                .text_color(rgb(GRAY))
+                                .text_color(rgb(gray))
                                 .text_size(px(12. * z))
                                 .child(format!("{:02}", i + 1)),
                         )
@@ -549,19 +663,19 @@ impl Manager {
                 )
             };
 
-            let fill = key.first().map_or(0x14b895, |i| TINT[i % TINT.len()]);
+            let fill = key.first().map_or(0x3986ff, |i| TINT[i % TINT.len()]);
             let target = key.clone();
             let icon = div()
                 .relative()
                 .w(px(30. * z))
                 .h(px(30. * z))
                 .rounded(px(8. * z))
-                .bg(rgba(0xffffff80))
+                .bg(rgba(if dark { 0xffffff15 } else { 0xffffff80 }))
                 .flex()
                 .justify_center()
                 .items_center();
             let icon = if n.folder {
-                let paint = rgb(INK);
+                let paint = rgb(ink);
                 icon.child(
                     div()
                         .absolute()
@@ -585,7 +699,7 @@ impl Manager {
                     svg()
                         .data(icons::file(&n.path))
                         .size(px(21. * z))
-                        .text_color(rgb(INK)),
+                        .text_color(rgb(ink)),
                 )
             };
             map = map.child(
@@ -603,7 +717,7 @@ impl Manager {
                     .border_color(rgb(col))
                     .bg(rgba((fill << 8) | 0x4d))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgba((fill << 8) | 0x88)))
+                    .hover(move |s| s.bg(rgba((fill << 8) | if dark { 0x64 } else { 0x88 })))
                     .flex()
                     .items_center()
                     .px(px(12. * z))
@@ -620,7 +734,7 @@ impl Manager {
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(15. * z))
-                                    .text_color(rgb(INK))
+                                    .text_color(rgb(ink))
                                     .child(n.name()),
                             )
                             .child(
@@ -629,7 +743,7 @@ impl Manager {
                                     .items_center()
                                     .gap(px(4. * z))
                                     .text_size(px(11. * z))
-                                    .text_color(rgb(0x384a54))
+                                    .text_color(rgb(gray))
                                     .child(div().flex_1().truncate().child(meta))
                                     .when(!n.folder, |d| {
                                         d.child(
@@ -645,7 +759,7 @@ impl Manager {
                         d.child(
                             div()
                                 .text_size(px(18. * z))
-                                .text_color(rgb(INK))
+                                .text_color(rgb(ink))
                                 .child(if open { "−" } else { "+" }),
                         )
                     })
@@ -697,9 +811,24 @@ impl Render for Manager {
                 w.request_animation_frame();
             }
         }
+        if let Some(p) = &mut self.preview
+            && let media::View::Movie(v) = &mut p.view
+            && v.tick()
+        {
+            w.request_animation_frame();
+        }
         let n = self.root.get(&self.selected);
         let pages = n.children.as_ref().map_or(0, |c| c.len().div_ceil(PAGE));
 
+        let reader::Palette {
+            ink,
+            gray,
+            line,
+            surface,
+            control,
+            hover_bg,
+            ..
+        } = reader::palette(self.dark);
         let btn = |label, a| self.button(label, a, cx);
         let mut view = div()
             .size_full()
@@ -711,8 +840,8 @@ impl Render for Manager {
                 "Noto Sans CJK TC"
             })
             .text_size(px(13.))
-            .text_color(rgb(INK))
-            .bg(rgb(0xffffff))
+            .text_color(rgb(ink))
+            .bg(rgb(surface))
             .child(
                 div()
                     .relative()
@@ -734,12 +863,14 @@ impl Render for Manager {
                             .p_1()
                             .rounded_lg()
                             .shadow_md()
-                            .bg(rgb(0xffffff))
+                            .bg(rgb(surface))
                             .when(pages > 1, |d| {
                                 d.child(btn("‹", Action::Page(-1)))
                                     .child(format!("{} / {}", n.page + 1, pages))
                                     .child(btn("›", Action::Page(1)))
                             })
+                            .child(btn("搜尋", Action::Search))
+                            .child(btn(if self.dark { "淺色" } else { "深色" }, Action::Theme))
                             .child(btn("儲存工作區", Action::SaveWorkspace))
                             .child(btn("−", Action::Zoom(-0.1)))
                             .child(
@@ -767,13 +898,13 @@ impl Render for Manager {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .h_full()
-                                .bg(rgb(0xe9eef1))
+                                .bg(rgb(control))
                                 .cursor(CursorStyle::ResizeLeftRight)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(|d| d.bg(rgb(0xb4d8d0)))
-                                .child(div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x51756f)))
+                                .hover(move |d| d.bg(rgb(hover_bg)))
+                                .child(div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x4974b9)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -789,7 +920,7 @@ impl Render for Manager {
                                 .flex_shrink_0()
                                 .h_full()
                                 .border_l_1()
-                                .border_color(rgb(LINE))
+                                .border_color(rgb(line))
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -799,7 +930,7 @@ impl Render for Manager {
                                         .p_4()
                                         .gap_2()
                                         .border_b_1()
-                                        .border_color(rgb(LINE))
+                                        .border_color(rgb(line))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -808,61 +939,12 @@ impl Render for Manager {
                                                 .text_size(px(18.))
                                                 .child(p.title.clone()),
                                         )
-                                        .when_some(p.gutter.as_ref(), |d, (_, count)| {
-                                            d.child(
-                                                div()
-                                                    .text_color(rgb(GRAY))
-                                                    .child(format!("{count} 行")),
-                                            )
+                                        .when_some(p.count(), |d, count| {
+                                            d.child(div().text_color(rgb(gray)).child(count))
                                         })
                                         .child(btn("關閉", Action::Close)),
                                 )
-                                .child(
-                                    div()
-                                        .id(("document", p.id))
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_scroll()
-                                        .p_4()
-                                        .text_size(px(15.))
-                                        .line_height(px(26.))
-                                        .when_else(
-                                            p.gutter.is_some(),
-                                            |d| {
-                                                let (numbers, _) = p.gutter.as_ref().unwrap();
-                                                d.flex()
-                                                    .items_start()
-                                                    .whitespace_nowrap()
-                                                    .font_family(if cfg!(windows) {
-                                                        "Consolas"
-                                                    } else {
-                                                        "DejaVu Sans Mono"
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_right()
-                                                            .pr_3()
-                                                            .mr_3()
-                                                            .border_r_1()
-                                                            .border_color(rgb(LINE))
-                                                            .text_color(rgb(GRAY))
-                                                            .child(numbers.clone()),
-                                                    )
-                                                    .child(
-                                                        div().flex_shrink_0().child(p.body.clone()),
-                                                    )
-                                            },
-                                            |d| {
-                                                d.font_family(if cfg!(windows) {
-                                                    "Microsoft JhengHei UI"
-                                                } else {
-                                                    "Noto Serif CJK TC"
-                                                })
-                                                .child(p.body.clone())
-                                            },
-                                        ),
-                                ),
+                                .child(self.reader(p, w, cx)),
                         ),
                 )
             });
@@ -901,8 +983,8 @@ impl Render for Manager {
                     .left_4()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(INK))
-                    .text_color(rgb(0xffffff))
+                    .bg(rgb(ink))
+                    .text_color(rgb(surface))
                     .child(self.message.clone())
                     .child(btn("知道了", Action::Cancel)),
             );
@@ -929,6 +1011,9 @@ impl Render for Manager {
                 items.push((edit.label(), Action::Edit(edit)));
             }
             items.push(("重新整理", Action::Refresh));
+            if !n.folder && n.path.is_file() && !n.path.is_symlink() {
+                items.push(("刪除檔案", Action::Edit(Edit::Delete)));
+            }
             let size = w.viewport_size();
             let height = px(54. + items.len() as f32 * 36.);
             let mut menu = div()
@@ -940,15 +1025,15 @@ impl Render for Manager {
                 .p_2()
                 .rounded_xl()
                 .shadow_lg()
-                .bg(rgb(0xffffff))
+                .bg(rgb(surface))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(line))
                 .child(
                     div()
                         .truncate()
                         .px_3()
                         .py_2()
-                        .text_color(rgb(GRAY))
+                        .text_color(rgb(gray))
                         .child(n.name()),
                 );
             for (label, action) in items {
@@ -961,7 +1046,11 @@ impl Render for Manager {
                         .rounded_md()
                         .px_3()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0xe3f2ef)))
+                        .when_else(
+                            matches!(action, Action::Edit(Edit::Delete)),
+                            |d| d.text_color(rgb(0xb42336)).hover(|s| s.bg(rgb(0xffeded))),
+                            |d| d.hover(move |s| s.bg(rgb(hover_bg))),
+                        )
                         .child(label)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if let Err(e) = this.act(action, w, cx) {
@@ -988,20 +1077,23 @@ impl Render for Manager {
                 )
                 .child(menu);
         }
+        if let Some(state) = &self.search {
+            view = view.child(self.search_dialog(state, w, cx));
+        }
         view.when_some(self.editing.as_ref(), |view, path| {
             view.child(
                 div()
                     .absolute()
                     .size_full()
                     .occlude()
-                    .bg(rgba(0x0d282766))
+                    .bg(rgba(0x0d1c3866))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .w(px(410.))
-                            .bg(rgb(0xffffff))
+                            .bg(rgb(surface))
                             .p_6()
                             .rounded_xl()
                             .shadow_lg()
@@ -1010,21 +1102,30 @@ impl Render for Manager {
                             .gap_4()
                             .child(path.label())
                             .child(
-                                div().truncate().text_color(rgb(GRAY)).child(match path {
-                                    Edit::New { inside: false, .. } => self
-                                        .root
-                                        .get(&self.selected[..self.selected.len() - 1])
-                                        .name(),
-                                    _ => n.name(),
-                                }),
-                            )
-                            .child(
                                 div()
-                                    .border_1()
-                                    .border_color(rgb(ACCENT))
-                                    .rounded_lg()
-                                    .p_2()
-                                    .child(Input::new(&self.input)),
+                                    .when(!matches!(path, Edit::Delete), |d| d.truncate())
+                                    .text_color(rgb(gray))
+                                    .child(match path {
+                                        Edit::New { inside: false, .. } => self
+                                            .root
+                                            .get(&self.selected[..self.selected.len() - 1])
+                                            .name(),
+                                        _ => n.name(),
+                                    }),
+                            )
+                            .when_else(
+                                matches!(path, Edit::Delete),
+                                |d| d.child("確定要將此檔案移至資源回收筒嗎？"),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .border_1()
+                                            .border_color(rgb(ACCENT))
+                                            .rounded_lg()
+                                            .p_2()
+                                            .child(Input::new(&self.input)),
+                                    )
+                                },
                             )
                             .child(div().text_color(rgb(0xd34b51)).child(self.message.clone()))
                             .child(
@@ -1040,7 +1141,14 @@ impl Render for Manager {
                                         },
                                     )
                                     .child(btn("取消", Action::Cancel))
-                                    .child(btn("確定", Action::Save)),
+                                    .child(btn(
+                                        if matches!(path, Edit::Delete) {
+                                            "移至資源回收筒"
+                                        } else {
+                                            "確定"
+                                        },
+                                        Action::Save,
+                                    )),
                             ),
                     ),
             )
@@ -1064,11 +1172,13 @@ fn main() -> io::Result<()> {
     let path = std::path::absolute(path)?;
     let mut root = Node::root(path)?;
     let saved = workspace::Workspace::load(&mut root);
+    let dark = saved.as_ref().is_some_and(|s| s.dark);
     let (zoom, [x, y], split) = saved
         .map(|s| (s.zoom.clamp(0.5, 2.), s.offset, s.split.clamp(0., 1.)))
         .unwrap_or((1., [0., 0.], 0.38));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        reader::theme(dark, cx);
 
         let bounds = Bounds::centered(None, size(px(1130.), px(780.)), cx);
         gpui_kit::open_window(
@@ -1081,6 +1191,8 @@ fn main() -> io::Result<()> {
                 w.set_window_title("Branchfile");
                 let input = cx.new(|cx| InputState::new(w, cx));
                 let manager = cx.new(|_| Manager {
+                    search: None,
+                    dark,
                     root,
                     selected: vec![],
                     zoom,

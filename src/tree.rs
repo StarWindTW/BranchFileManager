@@ -13,7 +13,7 @@ fn stream(path: &Path) -> PathBuf {
     name.push(NOTE);
     PathBuf::from(name)
 }
-fn notes(path: &Path) -> Vec<String> {
+pub(crate) fn notes(path: &Path) -> Vec<String> {
     let mut buf = [0u8; 2048];
     #[cfg(windows)]
     let len = {
@@ -232,7 +232,7 @@ mod tests {
     }
 }
 
-fn timestamp(t: std::time::SystemTime) -> Option<String> {
+pub(crate) fn timestamp(t: std::time::SystemTime) -> Option<String> {
     use time::{OffsetDateTime, UtcOffset};
     let date = OffsetDateTime::from(t).checked_to_offset(UtcOffset::from_hms(8, 0, 0).ok()?)?;
     Some(format!(
@@ -251,4 +251,69 @@ fn timestamp_rolls_date_forward_in_taipei() {
         timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60000)).as_deref(),
         Some("1970/01/02 00:40")
     );
+}
+
+#[cfg(windows)]
+pub use crate::win::recycle;
+#[cfg(target_os = "linux")]
+pub fn recycle(path: &Path) -> io::Result<()> {
+    let output = std::process::Command::new("gio")
+        .arg("trash")
+        .arg("--")
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "無法移至回收筒 {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+impl Node {
+    pub fn delete_file(
+        &mut self,
+        index: usize,
+        trash: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let children = self
+            .children
+            .as_mut()
+            .ok_or_else(|| io::Error::other("請重新整理目錄"))?;
+        let file = children
+            .get(index)
+            .ok_or_else(|| io::Error::other("找不到檔案"))?;
+        if file.folder || !fs::symlink_metadata(&file.path)?.is_file() {
+            return Err(io::Error::other("僅能刪除一般檔案"));
+        }
+        trash(&file.path)?;
+        children.remove(index);
+        self.page = self.page.min(children.len().saturating_sub(1) / PAGE);
+        Ok(())
+    }
+}
+
+#[test]
+fn deletion_handles_cancel_and_last_page() {
+    let dir = std::env::temp_dir().join(format!("bf-delete-{}", std::process::id()));
+    fs::create_dir_all(dir.join("folder")).unwrap();
+    for i in 0..PAGE {
+        fs::write(dir.join(format!("{i:02}.txt")), "keep").unwrap();
+    }
+    let mut root = Node::root(dir.clone()).unwrap();
+    root.page = 1;
+    assert!(root.delete_file(0, |_| panic!()).is_err());
+    assert!(
+        root.delete_file(PAGE, |_| Err(io::Error::other("cancel")))
+            .is_err()
+    );
+    assert_eq!(root.page, 1);
+    let path = root.get(&[PAGE]).path.clone();
+    root.delete_file(PAGE, |p| fs::rename(p, dir.join("folder/recovered")))
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(root.page, 0);
+    assert_eq!(root.children.unwrap().len(), PAGE);
+    fs::remove_dir_all(dir).unwrap();
 }

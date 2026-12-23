@@ -10,6 +10,8 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub struct Workspace {
+    #[serde(default)]
+    pub dark: bool,
     root: PathBuf,
     pub zoom: f32,
     pub offset: [f32; 2],
@@ -34,6 +36,7 @@ fn location(root: &Path) -> io::Result<PathBuf> {
 impl Workspace {
     fn capture(root: &Node, zoom: f32, offset: [f32; 2], split: f32) -> Self {
         let mut state = Self {
+            dark: false,
             root: root.path.clone(),
             zoom,
             offset,
@@ -87,13 +90,14 @@ impl Workspace {
 }
 impl Manager {
     pub fn save_workspace(&self) -> io::Result<()> {
-        Workspace::capture(
+        let mut state = Workspace::capture(
             &self.root,
             self.zoom,
             [self.offset.x.into(), self.offset.y.into()],
             self.split,
-        )
-        .write(&location(&self.root.path)?)
+        );
+        state.dark = self.dark;
+        state.write(&location(&self.root.path)?)
     }
 }
 #[test]

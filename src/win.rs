@@ -76,3 +76,36 @@ pub fn open(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+pub fn recycle(path: &Path) -> io::Result<()> {
+    use windows::Win32::{System::Com, UI::Shell};
+    use windows::core::PCWSTR;
+
+    fn run(path: &[u16]) -> windows::core::Result<bool> {
+        // Shell operations require a single-threaded COM apartment.
+        unsafe {
+            let item: Shell::IShellItem =
+                Shell::SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?;
+            let op: Shell::IFileOperation =
+                Com::CoCreateInstance(&Shell::FileOperation, None, Com::CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(Shell::FOFX_RECYCLEONDELETE | Shell::FOF_WANTNUKEWARNING)?;
+            op.DeleteItem(&item, None)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+        }
+    }
+    let name = wide(path.as_os_str());
+    let done = std::thread::spawn(move || unsafe {
+        Com::CoInitializeEx(None, Com::COINIT_APARTMENTTHREADED).ok()?;
+        let result = run(&name);
+        Com::CoUninitialize();
+        result
+    })
+    .join()
+    .map_err(|_| io::Error::other("回收作業中斷"))?
+    .map_err(io::Error::other)?;
+    if !done {
+        return Err(io::Error::other("已取消刪除"));
+    }
+    Ok(())
+}
