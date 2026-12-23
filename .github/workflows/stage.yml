@@ -1,0 +1,38 @@
+name: Verify and stage Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+        description: Successful Windows build run ID
+      tag:
+        required: true
+        description: Existing draft release tag
+permissions:
+  actions: read
+  contents: write
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Verify source and archive before uploading to draft
+        run: |
+          set -eu
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          test "$(gh run view "$RUN_ID" --json headSha,conclusion,workflowName,event --jq '[.headSha,.conclusion,.workflowName,.event]|join(" ")')" = "$sha success Windows x64 push"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh run download "$RUN_ID" -n windows-x64
+          zip="Branchfile-$TAG-windows-x64.zip"
+          mv Branchfile-windows-x64.zip "$zip"
+          unzip -t "$zip"
+          test "$(unzip -Z1 "$zip" | sort)" = "$(printf 'Branchfile.exe\nREADME.md')"
+          unzip "$zip"
+          file Branchfile.exe | grep 'PE32+.*GUI.*x86-64'
+          sha256sum "$zip" | tee "$zip.sha256" >> "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" "$zip" "$zip.sha256"
