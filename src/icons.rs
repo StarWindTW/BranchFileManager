@@ -6,6 +6,7 @@ macro_rules! glyph {
         concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d=""#, $path, r#""/></svg>"#).as_bytes()
     };
 }
+pub const CLOSE: &[u8] = glyph!("M6 6L18 18M18 6L6 18");
 pub fn file(path: &Path) -> &'static [u8] {
     let ext = path
         .extension()

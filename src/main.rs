@@ -4,12 +4,13 @@ mod preview;
 mod tree;
 #[cfg(windows)]
 mod win;
+mod workspace;
 use gpui_kit::{
     base::{Input, input::InputState},
     prelude::*,
     *,
 };
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, time::Instant};
 use tree::{Node, PAGE};
 
 const INK: u32 = 0x172e2b;
@@ -101,7 +102,7 @@ fn layout(
     y
 }
 
-const TINT: [u32; 5] = [0xc6e1ff, 0xb9ecdc, 0xffd5a6, 0xded4ff, 0xffccdb];
+const TINT: [u32; 5] = [0x72b7ff, 0x52d4ac, 0xffab53, 0xa48aff, 0xff88ac];
 #[derive(Clone, Copy)]
 enum Edit {
     Rename,
@@ -140,7 +141,7 @@ enum Action {
     Open,
     Preview,
     Close,
-    Resize,
+    SaveWorkspace,
     RemoveText(usize),
     Save,
     Cancel,
@@ -151,8 +152,26 @@ enum Action {
 struct Preview {
     title: String,
     body: SharedString,
+    gutter: Option<(SharedString, usize)>,
     id: usize,
 }
+struct Slide {
+    start: Instant,
+    from: f32,
+    opening: bool,
+}
+impl Slide {
+    fn sample(&self, now: Instant) -> (f32, bool) {
+        let (target, seconds) = if self.opening { (1., 0.23) } else { (0., 0.18) };
+        let t = now.duration_since(self.start).as_secs_f32() / seconds;
+        if t >= 1. {
+            return (target, true);
+        }
+        let eased = t * t * (3. - 2. * t);
+        (self.from + (target - self.from) * eased, false)
+    }
+}
+
 struct Manager {
     root: Node,
     selected: Vec<usize>,
@@ -164,6 +183,8 @@ struct Manager {
     editing: Option<Edit>,
     menu: Option<Point<Pixels>>,
     preview: Option<Preview>,
+    slide: Option<Slide>,
+    reveal: f32,
     split: f32,
     resizing: bool,
     serial: usize,
@@ -192,12 +213,27 @@ impl Manager {
     }
 
     fn map_width(&self, w: &Window) -> Pixels {
-        w.viewport_size().width
-            - if self.preview.is_some() {
-                panel(w.viewport_size().width, self.split)
-            } else {
-                px(0.)
+        w.viewport_size().width - panel(w.viewport_size().width, self.split) * self.reveal
+    }
+    fn slide_to(&mut self, opening: bool) {
+        if !opening {
+            self.resizing = false;
+        }
+        if self.preview.is_none() || self.slide.as_ref().is_some_and(|s| s.opening == opening) {
+            return;
+        }
+        if self.reveal == f32::from(opening) {
+            self.slide = None;
+            if !opening {
+                self.preview = None;
             }
+            return;
+        }
+        self.slide = Some(Slide {
+            start: Instant::now(),
+            from: self.reveal,
+            opening,
+        });
     }
     fn show(&mut self, cx: &mut Context<Self>) {
         let n = self.root.get(&self.selected);
@@ -207,14 +243,19 @@ impl Manager {
         self.preview = Some(Preview {
             title: n.name(),
             body: "讀取中…".into(),
+            gutter: None,
             id,
         });
-        let job = cx.background_spawn(async move { preview::read(&path).unwrap_or_else(|e| e) });
+        self.slide_to(true);
+        let job = cx.background_spawn(async move { preview::document(&path) });
         cx.spawn(async move |this, cx| {
-            let body = job.await;
+            let preview::Document { body, gutter } = job
+                .await
+                .unwrap_or_else(|body| preview::Document { body, gutter: None });
             let _ = this.update(cx, |this, cx| {
                 if let Some(p) = this.preview.as_mut().filter(|p| p.id == id) {
                     p.body = body.into();
+                    p.gutter = gutter.map(|(g, n)| (g.into(), n));
                     cx.notify();
                 }
             });
@@ -227,8 +268,11 @@ impl Manager {
         let n = self.root.get(&self.selected);
         match a {
             Action::Preview => self.show(cx),
-            Action::Close => self.preview = None,
-            Action::Resize => self.split = if self.split < 0.5 { 0.62 } else { 0.38 },
+            Action::Close => self.slide_to(false),
+            Action::SaveWorkspace => {
+                self.save_workspace()?;
+                self.message = "已儲存工作區".into();
+            }
             Action::RemoveText(i) => {
                 self.root
                     .get_mut(&self.selected)
@@ -238,7 +282,7 @@ impl Manager {
             Action::Refresh => {
                 self.root = Node::root(self.root.path.clone())?;
                 self.selected.clear();
-                self.preview = None;
+                self.slide_to(false);
             }
             Action::Open => {
                 #[cfg(windows)]
@@ -285,7 +329,7 @@ impl Manager {
                     key.push(i);
                     self.selected = key;
                     if old.is_some() {
-                        self.preview = None;
+                        self.slide_to(false);
                     }
                 }
                 self.editing = None;
@@ -318,7 +362,15 @@ impl Manager {
             .bg(rgb(if primary { ACCENT } else { 0xf2f4f5 }))
             .text_color(rgb(if primary { 0xffffff } else { INK }))
             .hover(move |s| s.bg(rgb(if primary { 0x065847 } else { 0xe0ebe8 })))
-            .child(label)
+            .when_else(
+                matches!(a, Action::Close),
+                |d| {
+                    d.px_0()
+                        .w(px(34.))
+                        .child(svg().data(icons::CLOSE).size(px(19.)).text_color(rgb(INK)))
+                },
+                |d| d.child(label),
+            )
             .on_click(cx.listener(move |this, _, w, cx| {
                 if let Err(e) = this.act(a, w, cx) {
                     this.message = e.to_string();
@@ -450,11 +502,11 @@ impl Manager {
                         .gap(px(9. * z))
                         .px(px(12. * z))
                         .rounded(px(RADIUS * z))
-                        .bg(rgba(0xffefbba8))
+                        .bg(rgba(0xffcb4455))
                         .border_l_4()
                         .border_color(rgb(accent))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffe698ce)).shadow_sm())
+                        .hover(|s| s.bg(rgba(0xffcb4499)))
                         .child(
                             div()
                                 .flex_1()
@@ -497,7 +549,7 @@ impl Manager {
                 )
             };
 
-            let fill = key.first().map_or(0x83d4c2, |i| TINT[i % TINT.len()]);
+            let fill = key.first().map_or(0x14b895, |i| TINT[i % TINT.len()]);
             let target = key.clone();
             let icon = div()
                 .relative()
@@ -548,10 +600,10 @@ impl Manager {
                     .rounded(px(RADIUS * z))
                     .border_1()
                     .when(selected, |d| d.border_2())
-                    .border_color(rgb(if selected { INK } else { col }))
-                    .bg(rgba((fill << 8) | 0xb8))
+                    .border_color(rgb(col))
+                    .bg(rgba((fill << 8) | 0x4d))
                     .cursor_pointer()
-                    .hover(move |s| s.border_color(rgb(INK)).shadow_md())
+                    .hover(move |s| s.bg(rgba((fill << 8) | 0x88)))
                     .flex()
                     .items_center()
                     .px(px(12. * z))
@@ -629,6 +681,22 @@ impl Manager {
 }
 impl Render for Manager {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(slide) = &self.slide {
+            let (visible, finished) = if cx.reduce_motion() {
+                (f32::from(slide.opening), true)
+            } else {
+                slide.sample(Instant::now())
+            };
+            self.reveal = visible;
+            if finished {
+                if !slide.opening {
+                    self.preview = None;
+                }
+                self.slide = None;
+            } else {
+                w.request_animation_frame();
+            }
+        }
         let n = self.root.get(&self.selected);
         let pages = n.children.as_ref().map_or(0, |c| c.len().div_ceil(PAGE));
 
@@ -672,6 +740,7 @@ impl Render for Manager {
                                     .child(format!("{} / {}", n.page + 1, pages))
                                     .child(btn("›", Action::Page(1)))
                             })
+                            .child(btn("儲存工作區", Action::SaveWorkspace))
                             .child(btn("−", Action::Zoom(-0.1)))
                             .child(
                                 div()
@@ -685,81 +754,115 @@ impl Render for Manager {
                     ),
             )
             .when_some(self.preview.as_ref(), |v, p| {
+                // Clip the moving edge while keeping the document at its final width.
                 v.child(
                     div()
-                        .w(px(12.))
+                        .flex()
                         .flex_shrink_0()
                         .h_full()
-                        .bg(rgb(0xe9eef1))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|d| d.bg(rgb(0xb4d8d0)))
-                        .child(div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x51756f)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.drag = None;
-                                this.resizing = true;
-                                cx.notify();
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(panel(w.viewport_size().width, self.split) - px(12.))
-                        .flex_shrink_0()
-                        .h_full()
-                        .border_l_1()
-                        .border_color(rgb(LINE))
-                        .flex()
-                        .flex_col()
+                        .overflow_hidden()
+                        .w(panel(w.viewport_size().width, self.split) * self.reveal)
                         .child(
                             div()
+                                .w(px(12.))
+                                .flex_shrink_0()
+                                .h_full()
+                                .bg(rgb(0xe9eef1))
+                                .cursor(CursorStyle::ResizeLeftRight)
                                 .flex()
                                 .items_center()
-                                .p_4()
-                                .gap_2()
-                                .border_b_1()
-                                .border_color(rgb(LINE))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(18.))
-                                        .child(p.title.clone()),
-                                )
-                                .child(btn(
-                                    if self.split < 0.5 { "加寬" } else { "縮窄" },
-                                    Action::Resize,
-                                ))
-                                .child(btn("關閉", Action::Close)),
+                                .justify_center()
+                                .hover(|d| d.bg(rgb(0xb4d8d0)))
+                                .child(div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x51756f)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.drag = None;
+                                        this.resizing = this.slide.is_none();
+                                        cx.notify();
+                                    }),
+                                ),
                         )
                         .child(
                             div()
-                                .id(("document", p.id))
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .p_6()
-                                .font_family(if p.title.ends_with(".json") {
-                                    if cfg!(windows) {
-                                        "Consolas"
-                                    } else {
-                                        "DejaVu Sans Mono"
-                                    }
-                                } else {
-                                    if cfg!(windows) {
-                                        "Microsoft JhengHei UI"
-                                    } else {
-                                        "Noto Serif CJK TC"
-                                    }
-                                })
-                                .text_size(px(16.))
-                                .line_height(px(30.))
-                                .child(p.body.clone()),
+                                .w(panel(w.viewport_size().width, self.split) - px(12.))
+                                .flex_shrink_0()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(rgb(LINE))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .p_4()
+                                        .gap_2()
+                                        .border_b_1()
+                                        .border_color(rgb(LINE))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(18.))
+                                                .child(p.title.clone()),
+                                        )
+                                        .when_some(p.gutter.as_ref(), |d, (_, count)| {
+                                            d.child(
+                                                div()
+                                                    .text_color(rgb(GRAY))
+                                                    .child(format!("{count} 行")),
+                                            )
+                                        })
+                                        .child(btn("關閉", Action::Close)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("document", p.id))
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_scroll()
+                                        .p_4()
+                                        .text_size(px(15.))
+                                        .line_height(px(26.))
+                                        .when_else(
+                                            p.gutter.is_some(),
+                                            |d| {
+                                                let (numbers, _) = p.gutter.as_ref().unwrap();
+                                                d.flex()
+                                                    .items_start()
+                                                    .whitespace_nowrap()
+                                                    .font_family(if cfg!(windows) {
+                                                        "Consolas"
+                                                    } else {
+                                                        "DejaVu Sans Mono"
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_right()
+                                                            .pr_3()
+                                                            .mr_3()
+                                                            .border_r_1()
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(GRAY))
+                                                            .child(numbers.clone()),
+                                                    )
+                                                    .child(
+                                                        div().flex_shrink_0().child(p.body.clone()),
+                                                    )
+                                            },
+                                            |d| {
+                                                d.font_family(if cfg!(windows) {
+                                                    "Microsoft JhengHei UI"
+                                                } else {
+                                                    "Noto Serif CJK TC"
+                                                })
+                                                .child(p.body.clone())
+                                            },
+                                        ),
+                                ),
                         ),
                 )
             });
@@ -959,10 +1062,14 @@ fn main() -> io::Result<()> {
     let path = path.canonicalize()?;
     #[cfg(windows)]
     let path = std::path::absolute(path)?;
-    let root = Node::root(path)?;
+    let mut root = Node::root(path)?;
+    let saved = workspace::Workspace::load(&mut root);
+    let (zoom, [x, y], split) = saved
+        .map(|s| (s.zoom.clamp(0.5, 2.), s.offset, s.split.clamp(0., 1.)))
+        .unwrap_or((1., [0., 0.], 0.38));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
         let bounds = Bounds::centered(None, size(px(1130.), px(780.)), cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -973,21 +1080,32 @@ fn main() -> io::Result<()> {
             move |w, cx| {
                 w.set_window_title("Branchfile");
                 let input = cx.new(|cx| InputState::new(w, cx));
-                cx.new(|_| Manager {
+                let manager = cx.new(|_| Manager {
                     root,
                     selected: vec![],
-                    zoom: 1.,
-                    offset: point(px(0.), px(0.)),
+                    zoom,
+                    offset: point(px(x), px(y)),
                     drag: None,
                     input,
                     menu: None,
                     preview: None,
-                    split: 0.38,
+                    slide: None,
+                    reveal: 0.,
+                    split,
                     resizing: false,
                     serial: 0,
                     editing: None,
                     message: String::new(),
+                });
+                let session = manager.clone();
+                cx.on_window_closed(move |cx, _| {
+                    if let Err(err) = session.read(cx).save_workspace() {
+                        eprintln!("工作區儲存失敗 {err}");
+                    }
+                    cx.quit()
                 })
+                .detach();
+                manager
             },
         )
         .detach_and_log_err(cx);
@@ -1083,4 +1201,27 @@ fn fixed_label_sizes_scale_with_canvas() {
         assert_eq!(label_size(z, false), size(px(264. * z), px(56. * z)));
         assert_eq!(label_size(z, true), size(px(264. * z), px(44. * z)));
     }
+}
+
+#[::core::prelude::v1::test]
+fn preview_slide_reverses_without_jumping() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let open = Slide {
+        start,
+        from: 0.,
+        opening: true,
+    };
+    let mid = start + Duration::from_millis(115);
+    let (visible, done) = open.sample(mid);
+    assert!(!done && (visible - 0.5).abs() < 0.001);
+    assert_eq!(open.sample(start + Duration::from_millis(230)), (1., true));
+    let close = Slide {
+        start: mid,
+        from: visible,
+        opening: false,
+    };
+    assert_eq!(close.sample(mid), (visible, false));
+    assert!(close.sample(mid + Duration::from_millis(90)).0 < visible);
+    assert_eq!(close.sample(mid + Duration::from_millis(180)), (0., true));
 }

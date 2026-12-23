@@ -6,7 +6,11 @@ use std::{
     process::Command,
 };
 const LIMIT: usize = 16 * 1024 * 1024;
-pub fn read(path: &Path) -> Result<String, String> {
+pub struct Document {
+    pub body: String,
+    pub gutter: Option<(String, usize)>,
+}
+pub fn document(path: &Path) -> Result<Document, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("僅能預覽一般檔案".into());
@@ -19,6 +23,7 @@ pub fn read(path: &Path) -> Result<String, String> {
     if meta.len() > LIMIT as u64 {
         return Err("檔案超過 16 MiB，請使用外部程式開啟".into());
     }
+    let mut warning = "";
     let mut body = match ext.as_str() {
         "docx" => docx(&fs::read(path).map_err(|e| e.to_string())?)
             .map_err(|_| "無法讀取 Word 文件，請確認文件完整且未加密")?,
@@ -40,7 +45,8 @@ pub fn read(path: &Path) -> Result<String, String> {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
                     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
                 } else {
-                    format!("JSON 格式有誤，顯示原文\n\n{raw}")
+                    warning = "JSON 格式有誤，顯示原文\n\n";
+                    raw.to_owned()
                 }
             } else {
                 raw.to_owned()
@@ -48,14 +54,32 @@ pub fn read(path: &Path) -> Result<String, String> {
         }
         _ => return Err("尚未支援此格式。可預覽 TXT、JSON、DOCX、DOC 及常見文字檔。".into()),
     };
-    if body.trim().is_empty() {
-        body = "沒有可顯示的文字".into();
+    let numbered = !matches!(ext.as_str(), "doc" | "docx");
+    if body.is_empty() || (!numbered && body.trim().is_empty()) {
+        return Ok(Document {
+            body: "沒有可顯示的文字".into(),
+            gutter: numbered.then_some((String::new(), 0)),
+        });
     }
-    if let Some((at, _)) = body.char_indices().nth(64000) {
+    if body.contains('\r') {
+        body = body.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    let cut = body.char_indices().nth(64000).map(|(i, _)| i);
+    let gutter = numbered.then(|| {
+        use std::fmt::Write;
+        let count = body.lines().count();
+        let mut numbers = String::from("\n".repeat(warning.lines().count()));
+        for i in 1..=body[..cut.unwrap_or(body.len())].lines().count() {
+            writeln!(numbers, "{i}").unwrap();
+        }
+        (numbers, count)
+    });
+    if let Some(at) = cut {
         body.truncate(at);
         body.push_str("\n\n已顯示前 64,000 個字元。");
     }
-    Ok(body)
+    body.insert_str(0, warning);
+    Ok(Document { body, gutter })
 }
 
 fn docx(bytes: &[u8]) -> io::Result<String> {
@@ -118,19 +142,26 @@ fn text_json_and_limits() {
     fs::create_dir(&dir).unwrap();
     let text = dir.join("草稿.TXT");
     fs::write(&text, "繁體中文").unwrap();
-    assert_eq!(read(&text).unwrap(), "繁體中文");
+    assert_eq!(document(&text).unwrap().body, "繁體中文");
+    fs::write(&text, "一\r\n\r\n三\r\n").unwrap();
+    assert_eq!(
+        document(&text).unwrap().gutter,
+        Some(("1\n2\n3\n".into(), 3))
+    );
+    fs::write(&text, "").unwrap();
+    assert_eq!(document(&text).unwrap().gutter, Some((String::new(), 0)));
     fs::write(&text, "文".repeat(64001)).unwrap();
-    assert!(read(&text).unwrap().contains("64,000"));
+    assert!(document(&text).unwrap().body.contains("64,000"));
     let json = dir.join("data.json");
     fs::write(&json, r#"{"abc":[1,2]}"#).unwrap();
-    assert!(read(&json).unwrap().contains("\n  \"abc\": ["));
+    assert!(document(&json).unwrap().body.contains("\n  \"abc\": ["));
     fs::write(&json, "{oops").unwrap();
-    assert!(read(&json).unwrap().contains("{oops"));
+    assert!(document(&json).unwrap().body.contains("{oops"));
     #[cfg(unix)]
     {
         let link = dir.join("link.txt");
         std::os::unix::fs::symlink(&text, &link).unwrap();
-        assert!(read(&link).is_err());
+        assert!(document(&link).is_err());
     }
     fs::remove_dir_all(dir).unwrap();
 }
