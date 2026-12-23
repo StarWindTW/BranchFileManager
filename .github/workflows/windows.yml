@@ -1,0 +1,26 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find Windows SDK shader compiler
+        run: |
+          $fxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw "Missing fxc.exe" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - run: |
+          Copy-Item target/release/branchfile.exe Branchfile.exe
+          Compress-Archive Branchfile.exe,README.md Branchfile-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: Branchfile-windows-x64.zip
