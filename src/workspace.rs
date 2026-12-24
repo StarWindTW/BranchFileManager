@@ -1,4 +1,4 @@
-use crate::{Manager, Node, PAGE};
+use crate::{Direction, Manager, Node, tree::PAGE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -8,14 +8,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub type Names = BTreeMap<PathBuf, String>;
+
 #[derive(Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
+    pub colors: crate::colors::Colors,
+    #[serde(default)]
+    pub orders: crate::order::Orders,
+    #[serde(default)]
     pub dark: bool,
+    #[serde(default)]
+    opened: u64,
     root: PathBuf,
     pub zoom: f32,
-    pub offset: [f32; 2],
+    #[serde(default)]
+    direction: Direction,
+    offset: [f32; 2],
     pub split: f32,
+    #[serde(default = "legacy_size")]
+    page_size: usize,
     expanded: BTreeMap<PathBuf, usize>,
 }
 
@@ -34,13 +48,26 @@ fn location(root: &Path) -> io::Result<PathBuf> {
         .join(format!("{:016x}.json", key.finish())))
 }
 impl Workspace {
+    pub fn offset_for(&self, direction: Direction) -> [f32; 2] {
+        if self.direction == direction {
+            self.offset
+        } else {
+            [0., 0.]
+        }
+    }
     fn capture(root: &Node, zoom: f32, offset: [f32; 2], split: f32) -> Self {
         let mut state = Self {
+            name: String::new(),
+            colors: Default::default(),
+            orders: Default::default(),
             dark: false,
+            opened: 0,
+            direction: Direction::default(),
             root: root.path.clone(),
             zoom,
             offset,
             split,
+            page_size: root.page_size,
             expanded: BTreeMap::new(),
         };
         state.record(root);
@@ -65,14 +92,21 @@ impl Workspace {
         if node.children.is_none() && node.expand().is_err() {
             return;
         }
+        self.orders.apply(node);
         if let Some(children) = &mut node.children {
-            node.page = (*page).min(children.len().saturating_sub(1) / PAGE);
+            node.page = page
+                .saturating_mul(self.page_size)
+                .min(children.len().saturating_sub(1))
+                / node.page_size;
             for child in children {
                 self.restore(child)
             }
         }
     }
     pub fn load(root: &mut Node) -> Option<Self> {
+        if root.path.as_os_str().is_empty() {
+            return None;
+        }
         let state: Self =
             serde_json::from_slice(&fs::read(location(&root.path).ok()?).ok()?).ok()?;
         if state.root != root.path {
@@ -89,14 +123,58 @@ impl Workspace {
     }
 }
 impl Manager {
+    pub fn unload_workspace(&mut self) {
+        self.autosave = None;
+        if self.root.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(err) = self.save_workspace() {
+            eprintln!("工作區儲存失敗 {err}");
+        }
+        self.preview = None;
+        self.search = None;
+        self.sorting = Default::default();
+        self.spotlight = None;
+        self.menu = None;
+        self.editing = None;
+        self.folder_key.clear();
+        self.selected.clear();
+        self.colors = Default::default();
+        self.orders = Default::default();
+        self.root = Node::unloaded();
+        self.page = crate::home::Page::Home;
+    }
+    // Dropping the previous task cancels its timer during continuous drags.
+    pub fn schedule_save(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(500));
+        self.autosave = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = this.save_workspace() {
+                    this.message = format!("工作區自動儲存失敗 · {err}");
+                    cx.notify();
+                }
+            });
+        }));
+    }
     pub fn save_workspace(&self) -> io::Result<()> {
+        if self.root.path.as_os_str().is_empty() {
+            return Ok(());
+        }
         let mut state = Workspace::capture(
             &self.root,
             self.zoom,
             [self.offset.x.into(), self.offset.y.into()],
             self.split,
         );
+        state.name = self.names.get(&self.root.path).cloned().unwrap_or_default();
+        state.colors = self.colors.clone();
+        state.orders = self.orders.clone();
+        state.direction = self.direction;
         state.dark = self.dark;
+        state.opened = self.opened;
         state.write(&location(&self.root.path)?)
     }
 }
@@ -106,22 +184,158 @@ fn reopen_nested_notes_and_view() {
     let root = dir.join("root");
     fs::create_dir_all(root.join("nested")).unwrap();
     fs::write(root.join("nested/a.txt"), "original").unwrap();
+    fs::write(root.join("nested/b.txt"), "second").unwrap();
     let mut tree = Node::root(root.clone()).unwrap();
     tree.get_mut(&[0]).expand().unwrap();
     for note in ["一", "二"] {
         tree.get_mut(&[0, 0]).change_text(None, Some(note)).unwrap();
     }
     let path = dir.join("view.json");
-    Workspace::capture(&tree, 1.5, [31., -2.], 0.6)
-        .write(&path)
-        .unwrap();
+    let mut state = Workspace::capture(&tree, 1.5, [31., -2.], 0.6);
+    assert!(state.orders.reorder(tree.get_mut(&[0]), 0, 1));
+    state.write(&path).unwrap();
+    tree = Node::unloaded();
+    assert!(tree.children.is_none() && tree.path.as_os_str().is_empty());
+    assert!(Workspace::load(&mut tree).is_none());
     let saved: Workspace = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let mut reopened = Node::root(root).unwrap();
     saved.restore(&mut reopened);
-    assert_eq!(reopened.get(&[0, 0]).notes, ["一", "二"]);
+    assert_eq!(reopened.get(&[0, 0]).name(), "b.txt");
+    assert_eq!(reopened.get(&[0, 1]).notes, ["一", "二"]);
     assert_eq!(
         (saved.zoom, saved.offset, saved.split),
         (1.5, [31., -2.], 0.6)
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+pub fn now() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn theme_path() -> io::Result<PathBuf> {
+    Ok(location(Path::new(""))?.with_file_name("appearance"))
+}
+pub fn theme() -> Option<bool> {
+    fs::read_to_string(theme_path().ok()?).ok()?.parse().ok()
+}
+pub fn save_theme(dark: bool) -> io::Result<()> {
+    let path = theme_path()?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, dark.to_string())
+}
+pub fn history(names: &mut Names) -> Vec<PathBuf> {
+    let Ok(file) = location(Path::new("")) else {
+        return vec![];
+    };
+    let Ok(entries) = fs::read_dir(file.parent().unwrap()) else {
+        return vec![];
+    };
+    sorted_history(entries, names)
+}
+fn sorted_history(entries: fs::ReadDir, names: &mut Names) -> Vec<PathBuf> {
+    let mut rows: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            let state: Workspace = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            if !state.root.is_absolute()
+                || location(&state.root).ok()?.file_name()? != path.file_name()?
+            {
+                return None;
+            }
+            let time = if state.opened == 0 {
+                entry
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis() as u64
+            } else {
+                state.opened
+            };
+            if !state.name.trim().is_empty() {
+                names.insert(state.root.clone(), state.name);
+            }
+            Some((time, state.root))
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| b.cmp(a));
+    rows.into_iter().map(|(_, path)| path).collect()
+}
+
+#[test]
+fn history_uses_open_time_and_ignores_invalid_entries() {
+    let dir = env::temp_dir().join(format!("branch-history-{}-{}", std::process::id(), now()));
+    fs::create_dir_all(&dir).unwrap();
+    let paths = [dir.join("new"), dir.join("old")];
+    for (path, time) in paths.iter().zip([20, 10]) {
+        fs::create_dir(path).unwrap();
+        let root = Node::root(path.clone()).unwrap();
+        let mut state = Workspace::capture(&root, 1., [0., 0.], 0.4);
+        state.opened = time;
+        if time == 20 {
+            state.name = "企劃工作室".into();
+        }
+        state
+            .write(&dir.join(location(path).unwrap().file_name().unwrap()))
+            .unwrap();
+    }
+    fs::write(dir.join("broken.json"), "{").unwrap();
+    let mut names = Names::new();
+    assert_eq!(
+        sorted_history(fs::read_dir(&dir).unwrap(), &mut names),
+        paths
+    );
+    assert_eq!(names[&paths[0]], "企劃工作室");
+    assert!(!names.contains_key(&paths[1]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+pub fn direction() -> Direction {
+    theme_path()
+        .ok()
+        .and_then(|p| fs::read(p.with_file_name("direction")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+pub fn save_direction(direction: Direction) -> io::Result<()> {
+    let path = theme_path()?.with_file_name("direction");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, serde_json::to_vec(&direction)?)
+}
+
+pub fn shortcut() -> String {
+    theme_path()
+        .ok()
+        .and_then(|p| fs::read_to_string(p.with_file_name("search-shortcut")).ok())
+        .unwrap_or_else(|| "Ctrl+K".into())
+}
+pub fn save_shortcut(value: &str) -> io::Result<()> {
+    let path = theme_path()?.with_file_name("search-shortcut");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, value)
+}
+
+fn legacy_size() -> usize {
+    PAGE
+}
+pub fn pagination() -> crate::pagination::Pagination {
+    theme_path()
+        .ok()
+        .and_then(|p| fs::read(p.with_file_name("pagination")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+pub fn save_pagination(value: crate::pagination::Pagination) -> io::Result<()> {
+    let path = theme_path()?.with_file_name("pagination");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, serde_json::to_vec(&value)?)
 }

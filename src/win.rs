@@ -109,3 +109,71 @@ pub fn recycle(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+// CF_HDROP is a DROPFILES header followed by a double-NUL-terminated UTF-16 list.
+pub fn copy_file(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{DataExchange::*, Memory::*},
+        UI::Input::KeyboardAndMouse::GetActiveWindow,
+    };
+    let mut names = wide(path.as_os_str());
+    names.push(0);
+    let header = DROPFILES {
+        pFiles: std::mem::size_of::<DROPFILES>() as u32,
+        fWide: 1,
+        ..Default::default()
+    };
+    // The clipboard takes ownership of the movable block only on success.
+    unsafe {
+        let mem = GlobalAlloc(
+            GMEM_MOVEABLE,
+            std::mem::size_of::<DROPFILES>() + names.len() * 2,
+        );
+        if mem.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            let ptr = GlobalLock(mem).cast::<DROPFILES>();
+            if ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            ptr.write_unaligned(header);
+            std::ptr::copy_nonoverlapping(names.as_ptr(), ptr.add(1).cast(), names.len());
+            GlobalUnlock(mem);
+            if OpenClipboard(GetActiveWindow()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let ok = EmptyClipboard() != 0 && !SetClipboardData(15, mem).is_null();
+            let error = io::Error::last_os_error();
+            CloseClipboard();
+            if !ok {
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            GlobalFree(mem);
+        }
+        result
+    }
+}
+
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let file = wide(path.as_os_str());
+    // With cidl=0 the shell selects the item named by the absolute PIDL.
+    unsafe {
+        let pidl = ILCreateFromPathW(file.as_ptr());
+        if pidl.is_null() {
+            return Err(io::Error::other("找不到項目"));
+        }
+        let result = SHOpenFolderAndSelectItems(pidl, 0, null(), 0);
+        CoTaskMemFree(pidl.cast());
+        if result < 0 {
+            return Err(io::Error::other(format!(
+                "無法在檔案總管中開啟 ({result:x})"
+            )));
+        }
+    }
+    Ok(())
+}

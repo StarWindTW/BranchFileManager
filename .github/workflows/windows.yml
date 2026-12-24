@@ -19,7 +19,7 @@ jobs:
       - run: cargo build --locked --release
       - run: |
           Copy-Item target/release/branchfile.exe Branchfile.exe
-          Compress-Archive Branchfile.exe,README.md Branchfile-windows-x64.zip
+          Compress-Archive Branchfile.exe,README.md,assets/material/LICENSE-MATERIAL,LICENSE-DOCXIDE Branchfile-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64

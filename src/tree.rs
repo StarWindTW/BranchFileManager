@@ -44,10 +44,44 @@ pub struct Node {
     pub length: u64,
     pub modified: String,
     pub children: Option<Vec<Node>>,
+    pub page_size: usize,
     pub page: usize,
 }
 
+pub fn sort_key(n: &Node) -> (bool, String) {
+    (!n.folder, n.name().to_lowercase())
+}
 impl Node {
+    pub fn repaginate(&mut self, size: usize, selected: Option<&[usize]>) {
+        let anchor = self.page.saturating_mul(self.page_size);
+        self.page_size = size;
+        self.page = 0;
+        if let Some(children) = &mut self.children {
+            let focus = selected.and_then(|path| path.split_first());
+            self.page = focus
+                .map_or(anchor, |(&i, _)| i)
+                .min(children.len().saturating_sub(1))
+                / size;
+            for (i, child) in children.iter_mut().enumerate() {
+                child.repaginate(
+                    size,
+                    focus.and_then(|(&index, tail)| (index == i).then_some(tail)),
+                );
+            }
+        }
+    }
+    pub fn unloaded() -> Self {
+        Node {
+            path: PathBuf::new(),
+            folder: true,
+            notes: vec![],
+            length: 0,
+            modified: String::new(),
+            children: None,
+            page_size: PAGE,
+            page: 0,
+        }
+    }
     pub fn root(path: PathBuf) -> io::Result<Self> {
         let mut node = Self {
             notes: notes(&path),
@@ -56,6 +90,7 @@ impl Node {
             length: 0,
             modified: String::new(),
             children: None,
+            page_size: PAGE,
             page: 0,
         };
         node.expand()?;
@@ -84,11 +119,12 @@ impl Node {
                         .and_then(timestamp)
                         .unwrap_or_else(|| "—".into()),
                     children: None,
+                    page_size: self.page_size,
                     page: 0,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_cached_key(|n| (!n.folder, n.name().to_lowercase()));
+        entries.sort_by_cached_key(sort_key);
         if let Some(old) = self.children.take() {
             let mut old: std::collections::HashMap<_, _> = old
                 .into_iter()
@@ -101,7 +137,9 @@ impl Node {
                 }
             }
         }
-        self.page = self.page.min(entries.len().saturating_sub(1) / PAGE);
+        self.page = self
+            .page
+            .min(entries.len().saturating_sub(1) / self.page_size);
         self.children = Some(entries);
         Ok(())
     }
@@ -186,7 +224,7 @@ impl Node {
             .iter()
             .position(|n| n.path == dest)
             .ok_or_else(|| io::Error::other("找不到新項目"))?;
-        self.page = i / PAGE;
+        self.page = i / self.page_size;
         Ok(i)
     }
 }
@@ -289,7 +327,9 @@ impl Node {
         }
         trash(&file.path)?;
         children.remove(index);
-        self.page = self.page.min(children.len().saturating_sub(1) / PAGE);
+        self.page = self
+            .page
+            .min(children.len().saturating_sub(1) / self.page_size);
         Ok(())
     }
 }

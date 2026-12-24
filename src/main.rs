@@ -1,9 +1,26 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod agents;
+mod colors;
+mod dialog;
+mod direction;
+use direction::Direction;
+mod glass;
+mod goo;
+mod home;
+mod order;
+mod submenu;
+use order::DragLabel;
+use submenu::{Menu, Sub};
+#[cfg(target_os = "linux")]
+mod file_clipboard;
+use home::{Page, SIDE, content_width};
 mod icons;
 mod media;
+mod pages;
 mod preview;
 mod reader;
 mod search;
+mod shortcut;
 mod tree;
 #[cfg(windows)]
 mod win;
@@ -14,34 +31,28 @@ use gpui_kit::{
     *,
 };
 use std::{io, path::PathBuf, time::Instant};
-use tree::{Node, PAGE};
+use tree::Node;
+#[cfg(test)]
+use tree::PAGE;
+mod pagination;
 
 const INK: u32 = 0x162642;
+const INSET: f32 = 12.;
+const GAP: f32 = 14.;
+const PANE_RADIUS: f32 = 16.;
+const TOOLBAR_WIDTH: f32 = 184.;
 const ACCENT: u32 = 0x2563eb;
 const GRAY: u32 = 0x506480;
 const LINE: u32 = 0xd7e2f2;
 const COLORS: [u32; 5] = [0x649edb, 0x50b3a0, 0xe79759, 0x9484db, 0xdc769c];
-const STRIDE: f32 = 344.;
-const W: f32 = 264.;
+const STRIDE: f32 = W + 80.;
+const W: f32 = 320.;
 const RADIUS: f32 = 14.;
 const H: f32 = 56.;
 
-fn label_size(zoom: f32, text: bool) -> Size<Pixels> {
-    size(px(W * zoom), px(if text { 44. } else { H } * zoom))
-}
-fn file_size(size: u64) -> String {
-    let mut value = size as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
-        if value < 1024. || unit == "TiB" {
-            return if unit == "B" {
-                format!("{size} B")
-            } else {
-                format!("{value:.1} {unit}")
-            };
-        }
-        value /= 1024.;
-    }
-    unreachable!()
+const SHORT_H: f32 = 44.;
+fn label_size(zoom: f32, compact: bool) -> Size<Pixels> {
+    size(px(W * zoom), px(if compact { SHORT_H } else { H } * zoom))
 }
 struct Card {
     text: Option<usize>,
@@ -52,6 +63,7 @@ struct Card {
     parent: Option<usize>,
 }
 
+#[cfg(test)]
 fn layout(
     n: &Node,
     index: Vec<usize>,
@@ -59,6 +71,26 @@ fn layout(
     row: &mut f32,
     out: &mut Vec<Card>,
 ) -> f32 {
+    layout_preview(n, index, parent, row, out, None)
+}
+const ROW_GAP: f32 = 12.;
+// The cursor tracks the next visible top. Card coordinates use the 56px reference box.
+fn allocate_row(row: &mut f32, height: f32) -> f32 {
+    let y = *row + (height - H) * 0.5;
+    *row += height + ROW_GAP;
+    y
+}
+
+fn layout_preview(
+    n: &Node,
+    index: Vec<usize>,
+    parent: Option<usize>,
+    row: &mut f32,
+    out: &mut Vec<Card>,
+    drag: Option<&order::Gesture>,
+) -> f32 {
+    let top = *row;
+    let height = if n.folder { H } else { SHORT_H };
     let id = out.len();
     let color = index.first().map_or(ACCENT, |i| COLORS[i % COLORS.len()]);
     let x = index.len() as f32;
@@ -72,16 +104,19 @@ fn layout(
     });
     let mut range = None;
     if let Some(children) = &n.children {
-        for (i, child) in children.iter().enumerate().skip(n.page * PAGE).take(PAGE) {
+        let start = n.page.saturating_mul(n.page_size);
+        for slot in start..start.saturating_add(n.page_size).min(children.len()) {
+            let i = drag.map_or(slot, |d| d.source_at(&index, slot));
+            let child = &children[i];
             let mut key = index.clone();
             key.push(i);
-            let y = layout(child, key, Some(id), row, out);
+            let y = layout_preview(child, key, Some(id), row, out, drag);
             let (first, _) = range.unwrap_or((y, y));
             range = Some((first, y));
         }
     }
     for i in 0..n.notes.len() {
-        let y = *row;
+        let y = allocate_row(row, SHORT_H);
         out.push(Card {
             text: Some(i),
             index: index.clone(),
@@ -92,15 +127,20 @@ fn layout(
         });
         let (first, _) = range.unwrap_or((y, y));
         range = Some((first, y));
-        *row += 68.;
     }
     let y = match range {
-        Some((first, last)) => (first + last) / 2.,
-        None => {
-            let y = *row;
-            *row += 68.;
-            y
+        Some((first, last)) => {
+            // A single short child still needs room for its taller parent.
+            let extra = (height + ROW_GAP - (*row - top)).max(0.);
+            if extra > 0. {
+                for child in &mut out[id + 1..] {
+                    child.y += extra * 0.5;
+                }
+                *row += extra;
+            }
+            (first + last + extra) * 0.5
         }
+        None => allocate_row(row, height),
     };
     out[id].y = y;
     y
@@ -109,6 +149,8 @@ fn layout(
 const TINT: [u32; 5] = [0x72b7ff, 0x52d4ac, 0xffab53, 0xa48aff, 0xff88ac];
 #[derive(Clone, Copy)]
 enum Edit {
+    Workspace,
+    Color(Option<usize>),
     Delete,
     Rename,
     Text(Option<usize>),
@@ -117,6 +159,8 @@ enum Edit {
 impl Edit {
     fn label(self) -> &'static str {
         match self {
+            Self::Workspace => "建立工作區",
+            Self::Color(_) => "標籤顏色",
             Self::Delete => "刪除檔案",
             Self::Rename => "重新命名",
             Self::Text(None) => "新增文字",
@@ -142,8 +186,8 @@ impl Edit {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    Inherit(Option<usize>),
     Search,
-    CloseSearch,
     SearchBody,
     Theme,
     Turn(isize),
@@ -151,14 +195,17 @@ enum Action {
     Edit(Edit),
     Refresh,
     Open,
+    CopyFile,
+    CopyPath,
+    Reveal,
+    Sort(order::Sort),
+    MovePage(isize),
     Preview,
     Close,
-    SaveWorkspace,
     RemoveText(usize),
     Save,
     Cancel,
     Zoom(f32),
-    Reset,
     Page(isize),
 }
 struct Preview {
@@ -166,6 +213,7 @@ struct Preview {
     title: String,
     view: media::View,
     page: usize,
+    pages: Option<pages::Pages>,
     lines: reader::Lines,
     id: usize,
 }
@@ -187,24 +235,59 @@ impl Slide {
 }
 
 struct Manager {
+    colors: colors::Colors,
+    glass: glass::Cache,
+    sorting: order::Sorting,
+    orders: order::Orders,
+    last_page: Page,
+    transition: Option<Instant>,
+    pagination: pagination::Pagination,
+    page_input: Entity<InputState>,
+    shortcut: String,
+    recording: bool,
+    direction: Direction,
+    theme_slide: Option<Slide>,
+    spotlight: Option<(PathBuf, Instant)>,
+    autosave: Option<Task<()>>,
+    page: Page,
+    names: workspace::Names,
+    history: Vec<PathBuf>,
+    opened: u64,
     search: Option<search::Search>,
     dark: bool,
     root: Node,
+    agent_root: Option<agents::Identity>,
+    plan: Option<agents::Plan>,
+    folder_key: Vec<usize>,
     selected: Vec<usize>,
+    zoom_motion: Option<ZoomMotion>,
     zoom: f32,
     offset: Point<Pixels>,
     drag: Option<Point<Pixels>>,
     input: Entity<InputState>,
 
     editing: Option<Edit>,
-    menu: Option<Point<Pixels>>,
+    picker: dialog::Picker,
+    menu: Option<Menu>,
     preview: Option<Preview>,
     slide: Option<Slide>,
     reveal: f32,
     split: f32,
-    resizing: bool,
+    resizing: Option<(Pixels, Pixels)>,
     serial: usize,
     message: String,
+}
+struct ZoomMotion {
+    start: Instant,
+    from: f32,
+    target: f32,
+    anchor: Point<Pixels>,
+}
+impl ZoomMotion {
+    fn sample(&self, now: Instant) -> f32 {
+        let t = (now.duration_since(self.start).as_secs_f32() / 0.18).min(1.);
+        self.target + (self.from - self.target) * (1. - t).powi(3)
+    }
 }
 // Offsets are measured from the center of the viewport.
 fn zoom_at(offset: &mut Point<Pixels>, zoom: &mut f32, delta: f32, anchor: Point<Pixels>) {
@@ -219,24 +302,137 @@ fn map_pivot(depth: f32, center_x: Pixels) -> Pixels {
     px((depth * STRIDE + W) / 2.).min((center_x - px(24.)).max(px(0.)))
 }
 fn map_height(w: &Window) -> Pixels {
-    w.viewport_size().height
+    (w.viewport_size().height - px(2. * (INSET + 1.))).max(px(1.))
 }
 fn panel(width: Pixels, split: f32) -> Pixels {
     let min = px(280.).min(width * 0.45);
     (width * split).clamp(min, width - px(260.).min(width * 0.45))
 }
 impl Manager {
+    fn enter_folder(&mut self, key: Vec<usize>, cx: &mut Context<Self>) {
+        let node = self.root.get_mut(&key);
+        if node.children.is_none() {
+            if let Err(err) = node.expand() {
+                self.message = err.to_string();
+                return;
+            }
+            self.orders.apply(node);
+        }
+        self.folder_key = key.clone();
+        self.selected = key;
+        self.sorting = Default::default();
+        self.drag = None;
+        self.slide_to(false);
+        self.reset();
+        self.transition = Some(Instant::now());
+        self.schedule_save(cx);
+    }
+
+    fn breadcrumbs(&self, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
+        let reader::Palette {
+            surface,
+            line,
+            ink,
+            gray,
+            hover_bg,
+            ..
+        } = reader::palette(self.dark);
+        let mut bar = div()
+            .absolute()
+            .left_4()
+            .when_else(
+                width < px(TOOLBAR_WIDTH + 180.),
+                |d| d.right_4().top(px(70.)),
+                |d| d.right(px(TOOLBAR_WIDTH + 28.)).top_4(),
+            )
+            .flex()
+            .items_center();
+        let mut trail = div()
+            .id(("breadcrumbs", self.folder_key.len()))
+            .occlude()
+            .min_w_0()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(line))
+            .bg(rgb(surface))
+            .shadow_sm()
+            .text_sm();
+        for depth in 0..=self.folder_key.len() {
+            let key = self.folder_key[..depth].to_vec();
+            let current = depth == self.folder_key.len();
+            if depth > 0 {
+                trail = trail.child(
+                    svg()
+                        .data(icons::CHEVRON_RIGHT)
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .text_color(rgb(gray)),
+                );
+            }
+            trail = trail.child(
+                div()
+                    .id(("crumb", depth))
+                    .px_2()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .min_w(px(44.))
+                    .max_w(px(180.))
+                    .child(div().truncate().child(if key.is_empty() {
+                        self.workspace_name(&self.root.path)
+                    } else {
+                        self.root.get(&key).name()
+                    }))
+                    .when_else(
+                        current,
+                        |d| {
+                            d.bg(rgb(hover_bg))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if self.dark { 0x93c5fd } else { ACCENT }))
+                        },
+                        |d| {
+                            d.text_color(rgb(ink))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.enter_folder(key.clone(), cx);
+                                    cx.notify();
+                                }))
+                        },
+                    ),
+            );
+        }
+        bar = bar.child(trail);
+        bar
+    }
+    fn queue_zoom(&mut self, delta: f32, anchor: Point<Pixels>) {
+        let target =
+            (self.zoom_motion.as_ref().map_or(self.zoom, |m| m.target) + delta).clamp(0.5, 2.);
+        self.zoom_motion = Some(ZoomMotion {
+            start: Instant::now(),
+            from: self.zoom,
+            target,
+            anchor,
+        });
+    }
     fn reset(&mut self) {
+        self.zoom_motion = None;
         self.offset = point(px(0.), px(0.));
         self.zoom = 1.;
     }
 
     fn map_width(&self, w: &Window) -> Pixels {
-        w.viewport_size().width - panel(w.viewport_size().width, self.split) * self.reveal
+        (content_width(w) - panel(content_width(w), self.split) * self.reveal - px(2.)).max(px(1.))
     }
     fn slide_to(&mut self, opening: bool) {
         if !opening {
-            self.resizing = false;
+            self.resizing = None;
         }
         if self.preview.is_none() || self.slide.as_ref().is_some_and(|s| s.opening == opening) {
             return;
@@ -265,6 +461,7 @@ impl Manager {
             path: path.clone(),
             title,
             page,
+            pages: None,
             lines: Default::default(),
             view: media::View::Message("讀取中…".into()),
             id,
@@ -280,6 +477,9 @@ impl Manager {
                     if let media::View::Text(doc) = &view {
                         p.lines = reader::Lines::new(doc);
                     }
+                    if let media::View::Pdf(doc) = &view {
+                        p.pages = Some(pages::Pages::new(doc));
+                    }
                     p.view = view;
                     cx.notify();
                 }
@@ -290,10 +490,23 @@ impl Manager {
     fn act(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) -> io::Result<()> {
         self.message.clear();
         self.menu = None;
+        if matches!(a, Action::Save) && matches!(self.editing, Some(Edit::Workspace)) {
+            let name = self.input.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                return Err(io::Error::other("請輸入工作區名稱"));
+            }
+            self.choose(name, cx);
+            return Ok(());
+        }
+        if matches!(
+            a,
+            Action::Zoom(_) | Action::Page(_) | Action::Refresh | Action::Save
+        ) {
+            self.schedule_save(cx);
+        }
         let n = self.root.get(&self.selected);
         match a {
             Action::Search => self.open_search(w, cx),
-            Action::CloseSearch => self.search = None,
             Action::SearchBody => {
                 if let Some(s) = &mut self.search {
                     s.body = !s.body;
@@ -301,8 +514,19 @@ impl Manager {
                 }
             }
             Action::Theme => {
+                let now = Instant::now();
+                let from = self
+                    .theme_slide
+                    .as_ref()
+                    .map_or(f32::from(self.dark), |s| s.sample(now).0);
                 self.dark = !self.dark;
+                self.theme_slide = Some(Slide {
+                    start: now,
+                    from,
+                    opening: self.dark,
+                });
                 reader::theme(self.dark, cx);
+                workspace::save_theme(self.dark)?;
             }
             Action::Turn(d) => {
                 if let Some(p) = &self.preview {
@@ -329,20 +553,59 @@ impl Manager {
             }
             Action::Preview => self.show(cx),
             Action::Close => self.slide_to(false),
-            Action::SaveWorkspace => {
-                self.save_workspace()?;
-                self.message = "已儲存工作區".into();
+            Action::Inherit(note) => {
+                self.colors.set(&n.path, note, None);
+                self.editing = None;
+                self.schedule_save(cx);
             }
             Action::RemoveText(i) => {
                 self.root
                     .get_mut(&self.selected)
                     .change_text(Some(i), None)?;
+                self.colors
+                    .remove_note(&self.root.get(&self.selected).path, i);
+                self.schedule_save(cx);
                 self.editing = None;
             }
             Action::Refresh => {
-                self.root = Node::root(self.root.path.clone())?;
-                self.selected.clear();
+                let folder = self.root.get_mut(&self.folder_key);
+                folder.expand()?;
+                self.orders.apply(folder);
+                self.selected = self.folder_key.clone();
                 self.slide_to(false);
+            }
+            Action::Sort(by) => {
+                self.orders.sort(self.root.get_mut(&self.selected), by)?;
+                self.schedule_save(cx);
+            }
+            Action::MovePage(delta) => {
+                let source = n.path.clone();
+                let mut dest = self.selected.clone();
+                if let Some(i) = dest.last_mut() {
+                    let page = (*i / n.page_size).saturating_add_signed(delta);
+                    *i = page * n.page_size + if delta < 0 { n.page_size - 1 } else { 0 };
+                    self.move_label(&source, &dest, cx);
+                }
+            }
+            Action::CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(
+                n.path.to_string_lossy().into_owned(),
+            )),
+            Action::CopyFile => {
+                #[cfg(windows)]
+                win::copy_file(&n.path)?;
+                #[cfg(target_os = "linux")]
+                file_clipboard::copy_file(&n.path).map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            Action::Reveal => {
+                #[cfg(windows)]
+                win::reveal(&n.path)?;
+                #[cfg(not(windows))]
+                {
+                    let mut child = std::process::Command::new("xdg-open")
+                        .arg(n.path.parent().unwrap_or(&n.path))
+                        .spawn()?;
+                    std::thread::spawn(move || child.wait());
+                }
             }
             Action::Open => {
                 #[cfg(windows)]
@@ -356,6 +619,7 @@ impl Manager {
                 }
             }
             Action::Edit(mode) => {
+                self.picker = Default::default();
                 if matches!(mode, Edit::Delete) {
                     if n.folder || self.selected.is_empty() {
                         return Err(io::Error::other("僅能刪除一般檔案"));
@@ -364,11 +628,21 @@ impl Manager {
                     return Ok(());
                 }
                 let value = match mode {
+                    Edit::Color(note) => format!(
+                        "#{:06X}",
+                        self.colors.resolve(&n.path, note).unwrap_or_else(|| self
+                            .selected
+                            .first()
+                            .map_or(ACCENT, |i| COLORS[i % COLORS.len()]))
+                    ),
                     Edit::Delete => unreachable!(),
                     Edit::Rename => n.name(),
                     Edit::Text(i) => i.map(|i| n.notes[i].clone()).unwrap_or_default(),
-                    Edit::New { .. } => String::new(),
+                    Edit::Workspace | Edit::New { .. } => String::new(),
                 };
+                if matches!(mode, Edit::Color(_)) {
+                    self.picker.set(colors::parse(&value)?);
+                }
                 self.editing = Some(mode);
                 self.input.update(cx, |s, cx| {
                     s.set_value(value, w, cx);
@@ -383,9 +657,12 @@ impl Manager {
                         .split_last()
                         .ok_or_else(|| io::Error::other("無法刪除根目錄"))?;
                     let close = self.preview.as_ref().is_some_and(|p| p.path == n.path);
+                    let deleted = n.path.clone();
                     self.root
                         .get_mut(parent)
                         .delete_file(index, tree::recycle)?;
+                    self.orders.forget(&deleted);
+                    self.colors.forget(&deleted);
                     self.selected.pop();
                     self.editing = None;
                     if close {
@@ -396,7 +673,9 @@ impl Manager {
                 }
                 let value = self.input.read(cx).value();
                 let mode = self.editing.unwrap();
-                if let Edit::Text(i) = mode {
+                if let Edit::Color(note) = mode {
+                    self.colors.set(&n.path, note, Some(colors::parse(&value)?));
+                } else if let Edit::Text(i) = mode {
                     self.root
                         .get_mut(&self.selected)
                         .change_text(i, Some(&value))?;
@@ -411,6 +690,21 @@ impl Manager {
                         &value,
                         matches!(mode, Edit::New { file: true, .. }),
                     )?;
+                    let parent = self.root.get_mut(&key);
+                    let dest = parent.get(&[i]).path.clone();
+                    if let Some(old) = &old {
+                        self.orders.rename(old, &dest);
+                        self.colors.rename(old, &dest);
+                    }
+                    self.orders.apply(parent);
+                    let i = parent
+                        .children
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .position(|item| item.path == dest)
+                        .unwrap();
+                    parent.page = i / parent.page_size;
                     key.push(i);
                     self.selected = key;
                     if old.is_some() {
@@ -419,15 +713,15 @@ impl Manager {
                 }
                 self.editing = None;
             }
-            Action::Zoom(d) => zoom_at(&mut self.offset, &mut self.zoom, d, Point::default()),
-            Action::Reset => self.reset(),
+            Action::Zoom(d) => self.queue_zoom(d, Point::default()),
             Action::Page(d) => {
+                self.transition = Some(Instant::now());
                 let n = self.root.get_mut(&self.selected);
                 if let Some(c) = &n.children {
                     n.page = n
                         .page
                         .saturating_add_signed(d)
-                        .min(c.len().saturating_sub(1) / PAGE);
+                        .min(c.len().saturating_sub(1) / n.page_size);
                 }
             }
         }
@@ -442,15 +736,16 @@ impl Manager {
         } = reader::palette(self.dark);
         let primary = matches!(a, Action::Save | Action::Search)
             || (matches!(a, Action::SearchBody) && self.search.as_ref().is_some_and(|s| s.body));
-        let danger = primary && matches!(self.editing, Some(Edit::Delete));
+        let danger = (primary && matches!(self.editing, Some(Edit::Delete)))
+            || matches!(a, Action::RemoveText(_));
         div()
             .id(label)
             .flex()
             .items_center()
             .justify_center()
-            .h(px(34.))
+            .h(px(if self.editing.is_some() { 38. } else { 34. }))
             .px_3()
-            .rounded_lg()
+            .rounded(px(10.))
             .cursor_pointer()
             .bg(rgb(if danger {
                 0xb42336
@@ -459,7 +754,7 @@ impl Manager {
             } else {
                 control
             }))
-            .text_color(rgb(if primary { 0xffffff } else { ink }))
+            .text_color(rgb(if primary || danger { 0xffffff } else { ink }))
             .hover(move |s| {
                 s.bg(rgb(if danger {
                     0x951c2e
@@ -470,13 +765,53 @@ impl Manager {
                 }))
             })
             .when_else(
-                matches!(a, Action::Close | Action::CloseSearch),
+                matches!(a, Action::Close | Action::Search),
                 |d| {
+                    if matches!(a, Action::Search) {
+                        return d.px_0().size(px(34.)).child(
+                            svg()
+                                .data(icons::SEARCH)
+                                .size(px(22.))
+                                .text_color(rgb(0xffffff)),
+                        );
+                    }
                     d.px_0()
                         .w(px(34.))
                         .child(svg().data(icons::CLOSE).size(px(19.)).text_color(rgb(ink)))
                 },
-                |d| d.child(label),
+                |d| {
+                    let glyph = match a {
+                        Action::Page(i) | Action::Turn(i) => {
+                            if i < 0 {
+                                icons::CHEVRON_LEFT
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            }
+                        }
+                        Action::Zoom(z) => {
+                            if z < 0. {
+                                icons::REMOVE
+                            } else {
+                                icons::ADD
+                            }
+                        }
+                        Action::SearchBody if primary => {
+                            return d
+                                .gap_1()
+                                .child(
+                                    svg()
+                                        .data(icons::CHECK)
+                                        .size(px(17.))
+                                        .text_color(rgb(0xffffff)),
+                                )
+                                .child(label);
+                        }
+                        _ => return d.child(label),
+                    };
+                    d.px_0()
+                        .w(px(34.))
+                        .child(svg().data(glyph).size(px(21.)).text_color(rgb(ink)))
+                },
             )
             .on_click(cx.listener(move |this, _, w, cx| {
                 if let Err(e) = this.act(a, w, cx) {
@@ -485,7 +820,12 @@ impl Manager {
                 cx.notify();
             }))
     }
-    fn map(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn map(
+        &self,
+        w: &Window,
+        cx: &Context<Self>,
+        geometry: (Vec<Card>, Pixels),
+    ) -> impl IntoElement {
         let reader::Palette {
             ink,
             gray,
@@ -493,41 +833,97 @@ impl Manager {
             ..
         } = reader::palette(self.dark);
         let dark = self.dark;
-        let mut cards = Vec::new();
-        let root_y = layout(&self.root, vec![], None, &mut 0., &mut cards);
         let z = self.zoom;
-        // Panel and window dimensions only affect the viewport, never node geometry.
-        let depth = cards.iter().map(|c| c.x).fold(0., f32::max);
-        let card_width = W;
-        let stride = STRIDE;
-
         let center_x = self.map_width(w) / 2.;
-        // Keep the root reachable on initial load even in a deeply expanded tree.
-        let pivot = map_pivot(depth, center_x);
-        let offset = self.offset
-            + point(
-                center_x - pivot * z,
-                map_height(w) / 2. - px((root_y + H / 2.) * z),
-            );
+        let (mut cards, pivot) = geometry;
+        for c in &mut cards {
+            if let Some(color) = self.colors.resolve(&self.root.get(&c.index).path, c.text) {
+                c.color = color;
+            }
+        }
+        let stride = STRIDE;
+        let offset = self.offset + point(center_x - pivot * z, map_height(w) / 2. - px(H / 2. * z));
         let pos = |c: &Card| offset + point(px(c.x * stride * z), px(c.y * z));
+        let radial = self.direction == Direction::Around;
+        let compact: Vec<_> = cards
+            .iter()
+            .map(|c| c.text.is_some() || !self.root.get(&c.index).folder)
+            .collect();
+        let height = |i: usize| if compact[i] { SHORT_H } else { H };
         let edges: Vec<_> = cards
             .iter()
-            .filter_map(|c| Some((pos(&cards[c.parent?]), pos(c), c.color)))
+            .enumerate()
+            .filter_map(|(i, c)| {
+                Some((
+                    pos(&cards[c.parent?]),
+                    pos(c),
+                    c.color,
+                    height(c.parent?),
+                    height(i),
+                ))
+            })
+            .collect();
+        let lifted = self.sorting.active.as_ref().and_then(|d| {
+            cards
+                .iter()
+                .position(|c| c.text.is_none() && c.index == d.source)
+        });
+        let shapes = match (lifted, &self.sorting.active) {
+            (Some(id), Some(d)) if !cx.reduce_motion() => {
+                goo::shapes(&cards, id, d.trail.lag, &compact)
+            }
+            _ => Default::default(),
+        };
+        let glass = self.glass.clone();
+        let labels: Vec<_> = cards
+            .iter()
+            .enumerate()
+            // The lifted liquid shape paints its own opaque, deforming backing.
+            .filter(|(id, _)| Some(*id) != lifted || !shapes.contains_key(id))
+            .map(|(i, c)| {
+                let note = compact[i];
+                Bounds::new(
+                    pos(c) + point(px(0.), px(if note { 6. * z } else { 0. })),
+                    label_size(z, note),
+                )
+            })
             .collect();
         let mut map = div()
             .id("map")
+            .on_drag_move::<DragLabel>(cx.listener(|this, e: &DragMoveEvent<DragLabel>, _, cx| {
+                if let Some(d) = &mut this.sorting.active {
+                    d.update(e.event.position);
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, _: &DragLabel, w, cx| {
+                if let Some(mut d) = this.sorting.active.take() {
+                    d.update(w.mouse_position());
+                    let path = this.root.get(&d.source).path.clone();
+                    let mut dest = d.source;
+                    *dest.last_mut().unwrap() = d.target;
+                    this.move_label(&path, &dest, cx);
+                    cx.notify();
+                }
+            }))
             .relative()
             .flex_1()
             .overflow_hidden()
+            .rounded(px(PANE_RADIUS - 1.))
             .bg(rgb(canvas_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, _| this.drag = Some(e.position)),
+                cx.listener(|this, e: &MouseDownEvent, _, _| {
+                    this.zoom_motion = None;
+                    this.drag = Some(e.position)
+                }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if e.dragging() {
-                    if let Some(last) = this.drag.replace(e.position) {
-                        this.offset += e.position - last;
+                    if let Some(last) = this.drag.as_mut() {
+                        this.offset += e.position - *last;
+                        *last = e.position;
+                        this.schedule_save(cx);
                         cx.notify();
                     }
                 } else {
@@ -535,19 +931,34 @@ impl Manager {
                 }
             }))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, w, cx| {
+                if this.sorting.active.is_some() {
+                    return;
+                }
                 let delta = match e.delta {
                     ScrollDelta::Lines(lines) => lines.y.clamp(-1., 1.) * 0.1,
                     ScrollDelta::Pixels(p) => (f32::from(p.y) / 400.).clamp(-0.15, 0.15),
                 };
-                let anchor = e.position - point(this.map_width(w) / 2., map_height(w) / 2.);
-                zoom_at(&mut this.offset, &mut this.zoom, delta, anchor);
+                let anchor = e.position
+                    - point(
+                        px(SIDE + INSET + 1.) + this.map_width(w) / 2.,
+                        w.viewport_size().height / 2.,
+                    );
+                this.queue_zoom(delta, anchor);
+                this.schedule_save(cx);
                 cx.notify();
             }))
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| {
+                    move |bounds, _, window, cx| {
                         let origin = bounds.origin;
+                        let mut scene = glass::Scene {
+                            size: bounds.size,
+                            background: canvas_bg,
+                            lines: vec![],
+                            curves: vec![],
+                            zoom: z,
+                        };
                         // Phase the grid from the same world origin as the nodes, including negative pans.
                         let step = 32. * z;
                         for vertical in [true, false] {
@@ -571,43 +982,73 @@ impl Manager {
                                         (point(px(0.), at), size(bounds.size.width, px(1.)))
                                     };
                                     let alpha = if i % 4 == 0 { 0x21 } else { 0x10 };
-                                    window.paint_quad(fill(
-                                        Bounds::new(origin + p, sz),
-                                        rgba((if dark { 0xa0c1d800 } else { 0x46688b00 }) | alpha),
-                                    ));
+                                    let color =
+                                        (if dark { 0xa0c1d800 } else { 0x46688b00 }) | alpha;
+                                    scene.lines.push((vertical, at, color));
+                                    window
+                                        .paint_quad(fill(Bounds::new(origin + p, sz), rgba(color)));
                                 }
                                 i += 1;
                             }
                         }
-                        for (a, b, col) in edges {
-                            let start = origin + a + point(px(card_width * z), px(H * z / 2.));
-                            let end = origin + b + point(px(0.), px(H * z / 2.));
-                            let d = point(px((stride - card_width) * 0.52 * z), px(0.));
+                        for (a, b, col, ha, hb) in edges {
+                            let (port, end_port, d) = if radial {
+                                // Intersect the ray with the horizontal card boundary.
+                                let delta = b - a;
+                                if delta.magnitude() < 1. {
+                                    continue;
+                                }
+                                let scale = |h: f32| {
+                                    0.5 * z
+                                        / (f32::from(delta.x).abs() / W)
+                                            .max(f32::from(delta.y).abs() / h)
+                                };
+                                (delta * scale(ha), delta * scale(hb), Point::default())
+                            } else {
+                                let sign = if b.x > a.x { 1. } else { -1. };
+                                (
+                                    point(px(sign * W * z / 2.), px(0.)),
+                                    point(px(sign * W * z / 2.), px(0.)),
+                                    point(px(sign * (stride - W) * 0.52 * z), px(0.)),
+                                )
+                            };
+                            let mid = origin + point(px(W * z / 2.), px(H * z / 2.));
+                            let start = mid + a + port;
+                            let end = mid + b - end_port;
                             let mut path = PathBuilder::stroke(px(2. * z));
                             path.move_to(start);
                             path.cubic_bezier_to(end, start + d, end - d);
                             if let Ok(path) = path.build() {
-                                window.paint_path(path, rgba((col << 8) | 0x99));
+                                let color = (col << 8) | 0x99;
+                                scene.curves.push((start - origin, end - origin, d, color));
+                                window.paint_path(path, rgba(color));
                             }
                         }
+                        glass.paint(window, cx, bounds, scene, &labels);
                     },
                 )
                 .absolute()
                 .size_full(),
             );
-        for (id, c) in cards.iter().enumerate() {
-            let p = pos(c);
+        // Paint the original card last, above its moving siblings.
+        for id in (0..cards.len())
+            .filter(|i| Some(*i) != lifted)
+            .chain(lifted)
+        {
+            let c = &cards[id];
+            let p = pos(c) + point(px(0.), px((H - height(id)) * 0.5 * z));
             let key = c.index.clone();
             let n = self.root.get(&key);
 
             if let Some(i) = c.text {
                 let accent = c.color;
+                let note_key = key.clone();
                 map = map.child(
                     div()
                         .id(("text", id))
                         .absolute()
                         .left(p.x)
-                        .top(p.y + px(6. * z))
+                        .top(p.y)
                         .w(label_size(z, true).width)
                         .h(label_size(z, true).height)
                         .flex_shrink_0()
@@ -616,11 +1057,11 @@ impl Manager {
                         .gap(px(9. * z))
                         .px(px(12. * z))
                         .rounded(px(RADIUS * z))
-                        .bg(rgba(0xffcb4455))
+                        .bg(rgba((accent << 8) | 0x55))
                         .border_l_4()
                         .border_color(rgb(accent))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(rgba(if dark { 0xffcb4468 } else { 0xffcb4499 })))
+                        .hover(move |s| s.bg(rgba((accent << 8) | if dark { 0x68 } else { 0x99 })))
                         .child(
                             div()
                                 .flex_1()
@@ -634,6 +1075,16 @@ impl Manager {
                                 .text_size(px(12. * z))
                                 .child(format!("{:02}", i + 1)),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                this.selected = note_key.clone();
+                                this.menu = Some(Menu::new(e.position, Some(i)));
+                                this.message.clear();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.selected = key.clone();
                             if let Err(e) = this.act(Action::Edit(Edit::Text(Some(i))), w, cx) {
@@ -645,63 +1096,65 @@ impl Manager {
                 continue;
             }
             let selected = self.selected == key;
-            let col = c.color;
-            let open = n.children.is_some();
-            let meta = if let Some(kids) = &n.children {
-                format!("{} 個項目", kids.len())
-            } else if n.folder {
-                "資料夾".into()
-            } else {
-                format!(
-                    "{}  ·  {}",
-                    n.path
-                        .extension()
-                        .unwrap_or_else(|| std::ffi::OsStr::new("檔案"))
-                        .to_string_lossy()
-                        .to_uppercase(),
-                    file_size(n.length)
-                )
-            };
-
-            let fill = key.first().map_or(0x3986ff, |i| TINT[i % TINT.len()]);
-            let target = key.clone();
-            let icon = div()
-                .relative()
-                .w(px(30. * z))
-                .h(px(30. * z))
-                .rounded(px(8. * z))
-                .bg(rgba(if dark { 0xffffff15 } else { 0xffffff80 }))
-                .flex()
-                .justify_center()
-                .items_center();
-            let icon = if n.folder {
-                let paint = rgb(ink);
-                icon.child(
+            if selected
+                && self.search.is_none()
+                && let Some((path, start)) = &self.spotlight
+                && path == &n.path
+            {
+                let t = (start.elapsed().as_secs_f32() / 1.5).min(1.);
+                let wave = if cx.reduce_motion() {
+                    0.
+                } else {
+                    (t * std::f32::consts::TAU).sin().powi(2)
+                };
+                let gap = px(4. + wave * 5.);
+                let alpha = if cx.reduce_motion() {
+                    0.9
+                } else {
+                    (1. - wave * 0.45) * ((1. - t) * 4.).min(1.)
+                };
+                let color = if dark { 0x93c5fd00 } else { 0x2563eb00 };
+                map = map.child(
                     div()
                         .absolute()
-                        .top(px(8. * z))
-                        .left(px(6. * z))
-                        .w(px(9. * z))
-                        .h(px(5. * z))
-                        .rounded(px(2. * z))
-                        .bg(paint),
-                )
-                .child(
-                    div()
-                        .mt(px(3. * z))
-                        .w(px(18. * z))
-                        .h(px(12. * z))
-                        .rounded(px(2. * z))
-                        .bg(paint),
-                )
-            } else {
-                icon.child(
-                    svg()
-                        .data(icons::file(&n.path))
-                        .size(px(21. * z))
-                        .text_color(rgb(ink)),
-                )
-            };
+                        .left(p.x - gap)
+                        .top(p.y - gap)
+                        .w(px(W * z) + gap * 2.)
+                        .h(px(height(id) * z) + gap * 2.)
+                        .rounded(px(RADIUS * z) + gap)
+                        .border_2()
+                        .border_color(rgba(color | (alpha * 255.) as u32)),
+                );
+            }
+            let col = c.color;
+            let open = n.children.is_some();
+            let fill = self
+                .colors
+                .resolve(&n.path, None)
+                .unwrap_or_else(|| key.first().map_or(0x3986ff, |i| TINT[i % TINT.len()]));
+            let liquid = shapes.get(&id);
+            if let Some(shape) = liquid {
+                map = map.child(shape.layer(
+                    p,
+                    z,
+                    fill,
+                    col,
+                    selected,
+                    lifted == Some(id),
+                    canvas_bg,
+                ));
+            }
+            let p = p + liquid.map_or(Point::default(), |s| s.content_offset() * z);
+            let target = key.clone();
+            let source = key.clone();
+            let toggle = key.clone();
+            let owner = cx.entity().downgrade();
+            let (glyph, color) = icons::item(&n.path, n.folder, dark);
+            let icon = svg()
+                .data(glyph)
+                .size(px(27. * z))
+                .flex_shrink_0()
+                .text_color(rgb(color));
             map = map.child(
                 div()
                     .id(("node", id))
@@ -709,15 +1162,23 @@ impl Manager {
                     .left(p.x)
                     .top(p.y)
                     .w(label_size(z, false).width)
-                    .h(label_size(z, false).height)
+                    .h(label_size(z, compact[id]).height)
                     .flex_shrink_0()
                     .rounded(px(RADIUS * z))
                     .border_1()
                     .when(selected, |d| d.border_2())
-                    .border_color(rgb(col))
-                    .bg(rgba((fill << 8) | 0x4d))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgba((fill << 8) | if dark { 0x64 } else { 0x88 })))
+                    .when_else(
+                        liquid.is_some(),
+                        |d| d.border_color(rgba(0)),
+                        |d| {
+                            d.border_color(rgb(col))
+                                .bg(rgba((fill << 8) | 0x5c))
+                                .hover(move |s| {
+                                    s.bg(rgba((fill << 8) | if dark { 0x73 } else { 0x88 }))
+                                })
+                        },
+                    )
                     .flex()
                     .items_center()
                     .px(px(12. * z))
@@ -726,48 +1187,96 @@ impl Manager {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .flex()
-                            .flex_col()
+                            .when(n.folder, |d| d.flex_col())
+                            .when(!n.folder, |d| d.items_center().gap(px(10. * z)))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .when(!n.folder, |d| d.flex_1())
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(15. * z))
                                     .text_color(rgb(ink))
-                                    .child(n.name()),
+                                    .child(if key.is_empty() {
+                                        self.workspace_name(&self.root.path)
+                                    } else {
+                                        n.name()
+                                    }),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4. * z))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(px(11. * z))
                                     .text_color(rgb(gray))
-                                    .child(div().flex_1().truncate().child(meta))
-                                    .when(!n.folder, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .child(n.modified.clone()),
+                                    .child(if n.folder {
+                                        n.children.as_ref().map_or_else(
+                                            || "資料夾".to_string(),
+                                            |kids| format!("{} 個項目", kids.len()),
                                         )
+                                    } else {
+                                        n.modified.clone()
                                     }),
                             ),
                     )
                     .when(n.folder, |d| {
                         d.child(
                             div()
+                                .id("expand")
+                                .size(px(26. * z))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected = toggle.clone();
+                                    let n = this.root.get_mut(&toggle);
+                                    if n.children.is_some() {
+                                        n.children = None;
+                                    } else if let Err(e) = n.expand() {
+                                        this.message = e.to_string();
+                                    } else {
+                                        this.orders.apply(n);
+                                    }
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }))
                                 .text_size(px(18. * z))
                                 .text_color(rgb(ink))
-                                .child(if open { "−" } else { "+" }),
+                                .child(
+                                    svg()
+                                        .data(if open { icons::REMOVE } else { icons::ADD })
+                                        .size(px(19. * z))
+                                        .text_color(rgb(ink)),
+                                ),
                         )
+                    })
+                    .when(key != self.folder_key, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                this.sorting.press = e.position;
+                                this.drag = None;
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_drag(DragLabel, move |_, _, w, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.start_sort(source.clone(), w);
+                                cx.notify();
+                            });
+                            cx.new(|_| DragLabel)
+                        })
                     })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                             this.selected = target.clone();
-                            this.menu = Some(e.position);
+                            this.menu = Some(Menu::new(e.position, None));
                             this.message.clear();
                             cx.stop_propagation();
                             cx.notify();
@@ -776,15 +1285,12 @@ impl Manager {
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         this.message.clear();
                         this.selected = key.clone();
-                        let n = this.root.get_mut(&key);
-                        if n.folder {
-                            if n.children.is_some() {
-                                n.children = None;
-                            } else if let Err(e) = n.expand() {
-                                this.message = e.to_string();
+                        if e.click_count() == 2 {
+                            if this.root.get(&key).folder {
+                                this.enter_folder(key.clone(), cx);
+                            } else {
+                                this.show(cx);
                             }
-                        } else if e.click_count() == 2 {
-                            this.show(cx);
                         }
                         cx.notify();
                     })),
@@ -793,8 +1299,127 @@ impl Manager {
         map
     }
 }
+fn context_groups(n: &Node, siblings: Option<(usize, usize)>) -> Vec<Vec<(&'static str, Action)>> {
+    let edit = |e: Edit| (e.label(), Action::Edit(e));
+    let mut open = vec![];
+    if !n.folder {
+        open.push(("預覽文件", Action::Preview));
+    }
+    open.extend([("打開", Action::Open), ("在檔案總管中開啟", Action::Reveal)]);
+    let mut manage = vec![("複製", Action::CopyFile), ("複製路徑", Action::CopyPath)];
+    if siblings.is_some() {
+        manage.push(edit(Edit::Rename));
+    }
+    let mut create = vec![];
+    for (inside, available) in [(false, siblings.is_some()), (true, n.folder)] {
+        if available {
+            for file in [true, false] {
+                create.push(edit(Edit::New { file, inside }));
+            }
+        }
+    }
+    let annotate = vec![edit(Edit::Text(None)), edit(Edit::Color(None))];
+    let mut arrange = vec![];
+    if let Some((i, len)) = siblings {
+        if i >= n.page_size {
+            arrange.push(("移到上一頁", Action::MovePage(-1)));
+        }
+        if i / n.page_size + 1 < len.div_ceil(n.page_size) {
+            arrange.push(("移到下一頁", Action::MovePage(1)));
+        }
+    }
+    if n.folder {
+        arrange.push(("預設排序", Action::Sort(order::Sort::Name)));
+    }
+    arrange.push(("重新整理", Action::Refresh));
+    let mut groups = vec![open, manage, create, annotate, arrange];
+    groups.retain(|g| !g.is_empty());
+    if !n.folder && n.path.is_file() && !n.path.is_symlink() {
+        groups.push(vec![edit(Edit::Delete)]);
+    }
+    groups
+}
+
+// GPUI clips children to rectangular bounds. Cover the four cutouts after
+// painting the map, then put the antialiased outline above the moving cards.
+fn pane_frame(backdrop: u32, line: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let r = px(PANE_RADIUS)
+                .min(bounds.size.width / 2.)
+                .min(bounds.size.height / 2.);
+            if r <= px(0.) {
+                return;
+            }
+            let mut mask = PathBuilder::fill();
+            for (corner, dx, dy) in [
+                (bounds.origin, 1., 1.),
+                (bounds.top_right(), -1., 1.),
+                (bounds.bottom_right(), -1., -1.),
+                (bounds.bottom_left(), 1., -1.),
+            ] {
+                let at = |x: f32, y: f32| corner + point(r * (x * dx), r * (y * dy));
+                // Cubic approximation of a quarter circle, mirrored into each corner.
+                let k = 1. - 0.5522848;
+                mask.move_to(corner);
+                mask.line_to(at(1., 0.));
+                mask.cubic_bezier_to(at(0., 1.), at(k, 0.), at(0., k));
+                mask.close();
+            }
+            if let Ok(path) = mask.build() {
+                window.paint_path(path, rgb(backdrop));
+            }
+            window.paint_quad(outline(bounds, rgb(line), BorderStyle::Solid).corner_radii(r));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 impl Render for Manager {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        if let Some(m) = &self.zoom_motion {
+            let next = if cx.reduce_motion() {
+                m.target
+            } else {
+                m.sample(now)
+            };
+            let delta = next - self.zoom;
+            zoom_at(&mut self.offset, &mut self.zoom, delta, m.anchor);
+            if next == m.target {
+                self.zoom_motion = None;
+            } else {
+                w.request_animation_frame();
+            }
+        }
+        if let Some(slide) = &self.theme_slide {
+            if cx.reduce_motion() || slide.sample(now).1 {
+                self.theme_slide = None;
+            } else {
+                w.request_animation_frame();
+            }
+        }
+        if let Some(closing) = self.search.as_ref().and_then(|s| s.closing.as_ref()) {
+            if cx.reduce_motion() || closing.sample(now).1 {
+                self.search = None;
+                if let Some((_, start)) = &mut self.spotlight {
+                    *start = now;
+                }
+            } else {
+                w.request_animation_frame();
+            }
+        }
+        if let Some((_, start)) = &self.spotlight
+            && self.search.is_none()
+        {
+            if start.elapsed().as_secs_f32() >= 1.5 || self.page != Page::Files {
+                self.spotlight = None;
+            } else {
+                w.request_animation_frame();
+            }
+        }
         if let Some(slide) = &self.slide {
             let (visible, finished) = if cx.reduce_motion() {
                 (f32::from(slide.opening), true)
@@ -817,20 +1442,43 @@ impl Render for Manager {
         {
             w.request_animation_frame();
         }
+        let geometry = if self.page == Page::Files {
+            Some(self.map_geometry(w, cx))
+        } else {
+            self.sorting = Default::default();
+            None
+        };
         let n = self.root.get(&self.selected);
-        let pages = n.children.as_ref().map_or(0, |c| c.len().div_ceil(PAGE));
+        let pages = n
+            .children
+            .as_ref()
+            .map_or(0, |c| c.len().div_ceil(n.page_size));
 
         let reader::Palette {
             ink,
             gray,
             line,
             surface,
-            control,
             hover_bg,
             ..
         } = reader::palette(self.dark);
+        if self.last_page != self.page {
+            self.last_page = self.page;
+            self.transition = Some(Instant::now());
+        }
+        let mut progress = 1.;
+        if let Some(start) = self.transition {
+            let t = start.elapsed().as_secs_f32() / 0.19;
+            if t >= 1. || cx.reduce_motion() {
+                self.transition = None;
+            } else {
+                progress = 1. - (1. - t).powi(3);
+                w.request_animation_frame();
+            }
+        }
         let btn = |label, a| self.button(label, a, cx);
-        let mut view = div()
+        let backdrop = if self.dark { 0x0a111c } else { 0xe8eef6 };
+        let shell = div()
             .size_full()
             .relative()
             .flex()
@@ -841,114 +1489,173 @@ impl Render for Manager {
             })
             .text_size(px(13.))
             .text_color(rgb(ink))
-            .bg(rgb(surface))
-            .child(
-                div()
-                    .relative()
-                    .min_w_0()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.map(w, cx))
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_4()
-                            .right_4()
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .p_1()
-                            .rounded_lg()
-                            .shadow_md()
-                            .bg(rgb(surface))
-                            .when(pages > 1, |d| {
-                                d.child(btn("‹", Action::Page(-1)))
-                                    .child(format!("{} / {}", n.page + 1, pages))
-                                    .child(btn("›", Action::Page(1)))
-                            })
-                            .child(btn("搜尋", Action::Search))
-                            .child(btn(if self.dark { "淺色" } else { "深色" }, Action::Theme))
-                            .child(btn("儲存工作區", Action::SaveWorkspace))
-                            .child(btn("−", Action::Zoom(-0.1)))
-                            .child(
-                                div()
-                                    .w(px(52.))
-                                    .text_center()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{:.0}%", self.zoom * 100.)),
-                            )
-                            .child(btn("＋", Action::Zoom(0.1)))
-                            .child(btn("置中", Action::Reset)),
-                    ),
-            )
-            .when_some(self.preview.as_ref(), |v, p| {
-                // Clip the moving edge while keeping the document at its final width.
-                v.child(
+            .bg(rgb(backdrop))
+            .child(self.sidebar(cx));
+        let viewport = w.viewport_size();
+        let with_editor = |view: Div| {
+            view.when_some(self.editing, |view, mode| {
+                view.child(self.editor(mode, viewport, cx))
+            })
+        };
+        if self.page != Page::Files {
+            return with_editor(
+                shell.child(
                     div()
                         .flex()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w_0()
                         .h_full()
+                        .relative()
+                        .top(px(10. * (1. - progress)))
+                        .opacity(progress)
+                        .child(self.dashboard(cx)),
+                ),
+            );
+        }
+        let mut view = shell.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .p(px(INSET))
+                .child(
+                    div()
+                        .relative()
+                        .min_w_0()
+                        .flex_1()
+                        .min_h_0()
+                        .rounded(px(PANE_RADIUS))
                         .overflow_hidden()
-                        .w(panel(w.viewport_size().width, self.split) * self.reveal)
+                        .p(px(1.))
+                        .shadow_sm()
+                        .flex()
+                        .flex_col()
+                        .opacity(progress)
+                        .top(px(10. * (1. - progress)))
+                        .child(self.map(w, cx, geometry.unwrap()))
+                        .child(self.breadcrumbs(self.map_width(w), cx))
                         .child(
                             div()
-                                .w(px(12.))
-                                .flex_shrink_0()
-                                .h_full()
-                                .bg(rgb(control))
-                                .cursor(CursorStyle::ResizeLeftRight)
+                                .absolute()
+                                .top_4()
+                                .right_4()
+                                .occlude()
+                                .w(px(TOOLBAR_WIDTH))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .hover(move |d| d.bg(rgb(hover_bg)))
-                                .child(div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x4974b9)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.drag = None;
-                                        this.resizing = this.slide.is_none();
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(panel(w.viewport_size().width, self.split) - px(12.))
-                                .flex_shrink_0()
-                                .h_full()
-                                .border_l_1()
+                                .justify_between()
+                                .p_1()
+                                .border_1()
                                 .border_color(rgb(line))
-                                .flex()
-                                .flex_col()
+                                .shadow_md()
+                                .rounded_xl()
+                                .bg(rgb(surface))
+                                .child(btn("搜尋", Action::Search))
+                                .child(div().w(px(1.)).h(px(20.)).bg(rgb(line)))
+                                .child(btn("−", Action::Zoom(-0.1)))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .p_4()
-                                        .gap_2()
-                                        .border_b_1()
-                                        .border_color(rgb(line))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(18.))
-                                                .child(p.title.clone()),
-                                        )
-                                        .when_some(p.count(), |d, count| {
-                                            d.child(div().text_color(rgb(gray)).child(count))
-                                        })
-                                        .child(btn("關閉", Action::Close)),
+                                        .w(px(52.))
+                                        .text_center()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{:.0}%", self.zoom * 100.)),
                                 )
-                                .child(self.reader(p, w, cx)),
-                        ),
+                                .child(btn("＋", Action::Zoom(0.1))),
+                        )
+                        .when(pages > 1, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom_4()
+                                    .right_4()
+                                    .occlude()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .p_1()
+                                    .rounded_xl()
+                                    .shadow_md()
+                                    .bg(rgb(surface))
+                                    .child(btn("‹", Action::Page(-1)))
+                                    .child(format!("{} / {}", n.page + 1, pages))
+                                    .child(btn("›", Action::Page(1))),
+                            )
+                        })
+                        .child(pane_frame(backdrop, line)),
                 )
-            });
-        if self.resizing {
+                .when_some(self.preview.as_ref(), |v, p| {
+                    // Clip the moving edge while keeping the document at its final width.
+                    v.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .w(panel(content_width(w), self.split) * self.reveal)
+                            .child(
+                                div()
+                                    .w(px(GAP))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .rounded_full()
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div().rounded_full().w(px(4.)).h(px(52.)).bg(rgb(0x4974b9)),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                                            this.drag = None;
+                                            this.resizing = this.slide.is_none().then(|| {
+                                                (e.position.x, panel(content_width(w), this.split))
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w((panel(content_width(w), self.split) - px(GAP)).max(px(1.)))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .rounded(px(PANE_RADIUS))
+                                    .bg(rgb(surface))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(rgb(line))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .p_4()
+                                            .gap_2()
+                                            .border_b_1()
+                                            .border_color(rgb(line))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(px(18.))
+                                                    .child(p.title.clone()),
+                                            )
+                                            .when_some(p.count(), |d, count| {
+                                                d.child(div().text_color(rgb(gray)).child(count))
+                                            })
+                                            .child(btn("關閉", Action::Close)),
+                                    )
+                                    .child(self.reader(p, w, cx)),
+                            ),
+                    )
+                }),
+        );
+        if self.resizing.is_some() {
             view = view.child(
                 div()
                     .absolute()
@@ -956,20 +1663,24 @@ impl Render for Manager {
                     .occlude()
                     .cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
-                        if e.dragging() {
-                            let width = w.viewport_size().width;
-                            this.split = (1.
-                                - f32::from(e.position.x - px(6.)) / f32::from(width).max(1.))
-                            .clamp(0., 1.);
+                        if e.dragging()
+                            && let Some((start, initial)) = this.resizing
+                        {
+                            let width = content_width(w);
+                            let desired = initial + (start - e.position.x);
+                            this.split =
+                                f32::from(panel(width, f32::from(desired) / f32::from(width)))
+                                    / f32::from(width);
+                            this.schedule_save(cx);
                         } else {
-                            this.resizing = false;
+                            this.resizing = None;
                         }
                         cx.notify();
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.resizing = false;
+                            this.resizing = None;
                             cx.notify();
                         }),
                     ),
@@ -980,7 +1691,7 @@ impl Render for Manager {
                 div()
                     .absolute()
                     .bottom_4()
-                    .left_4()
+                    .left(px(SIDE + 16.))
                     .p_3()
                     .rounded_lg()
                     .bg(rgb(ink))
@@ -989,76 +1700,133 @@ impl Render for Manager {
                     .child(btn("知道了", Action::Cancel)),
             );
         }
-        if let Some(pos) = self.menu {
-            let mut items = Vec::new();
-            if !n.folder {
-                items.push(("預覽文件", Action::Preview));
-                items.push(("使用外部程式開啟", Action::Open));
-            }
-            let mut edits = vec![];
-            if !self.selected.is_empty() {
-                edits.push(Edit::Rename);
-            }
-            edits.push(Edit::Text(None));
-            for inside in [false, true] {
-                if (inside && n.folder) || (!inside && !self.selected.is_empty()) {
-                    for file in [true, false] {
-                        edits.push(Edit::New { file, inside });
-                    }
-                }
-            }
-            for edit in edits {
-                items.push((edit.label(), Action::Edit(edit)));
-            }
-            items.push(("重新整理", Action::Refresh));
-            if !n.folder && n.path.is_file() && !n.path.is_symlink() {
-                items.push(("刪除檔案", Action::Edit(Edit::Delete)));
-            }
+        if let Some(state) = self.menu {
+            let pos = state.pos;
+            let siblings = self
+                .selected
+                .split_last()
+                .map(|(&i, key)| (i, self.root.get(key).children.as_ref().unwrap().len()));
+            let groups = if let Some(i) = state.note {
+                vec![vec![
+                    ("編輯文字", Action::Edit(Edit::Text(Some(i)))),
+                    ("標籤顏色", Action::Edit(Edit::Color(Some(i)))),
+                ]]
+            } else {
+                context_groups(n, siblings.filter(|_| self.selected != self.folder_key))
+            };
             let size = w.viewport_size();
-            let height = px(54. + items.len() as f32 * 36.);
+            let rows = groups.iter().map(Vec::len).sum::<usize>();
+            let height = px(80. + rows as f32 * 36. + (groups.len() - 1) as f32 * 11.);
+            let left = pos.x.min(size.width - px(submenu::WIDTH + 8.)).max(px(0.));
             let mut menu = div()
+                .id("context-menu")
+                .max_h(size.height)
+                .overflow_y_scroll()
                 .absolute()
-                .left(pos.x.min(size.width - px(236.)).max(px(0.)))
+                .left(left)
                 .top(pos.y.min(size.height - height).max(px(0.)))
                 .occlude()
-                .w(px(228.))
+                .w(px(submenu::WIDTH))
                 .p_2()
-                .rounded_xl()
+                .rounded(px(16.))
                 .shadow_lg()
                 .bg(rgb(surface))
                 .border_1()
                 .border_color(rgb(line))
-                .child(
+                .child({
+                    let (glyph, tint) = icons::item(&n.path, n.folder, self.dark);
                     div()
-                        .truncate()
-                        .px_3()
-                        .py_2()
-                        .text_color(rgb(gray))
-                        .child(n.name()),
-                );
-            for (label, action) in items {
-                menu = menu.child(
-                    div()
-                        .id(label)
-                        .h(px(36.))
                         .flex()
                         .items_center()
-                        .rounded_md()
+                        .gap_2()
                         .px_3()
-                        .cursor_pointer()
-                        .when_else(
-                            matches!(action, Action::Edit(Edit::Delete)),
-                            |d| d.text_color(rgb(0xb42336)).hover(|s| s.bg(rgb(0xffeded))),
-                            |d| d.hover(move |s| s.bg(rgb(hover_bg))),
+                        .h(px(44.))
+                        .mb_2()
+                        .rounded(px(10.))
+                        .bg(rgb(reader::palette(self.dark).canvas_bg))
+                        .child(
+                            svg()
+                                .data(glyph)
+                                .size(px(21.))
+                                .flex_shrink_0()
+                                .text_color(rgb(tint)),
                         )
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if let Err(e) = this.act(action, w, cx) {
-                                this.message = e.to_string()
-                            }
-                            cx.notify();
-                        })),
-                );
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if self.selected.is_empty() {
+                                    self.workspace_name(&n.path)
+                                } else {
+                                    n.name()
+                                }),
+                        )
+                });
+            for (index, items) in groups.into_iter().enumerate() {
+                if index > 0 {
+                    menu = menu.child(div().mx_2().my(px(5.)).h(px(1.)).bg(rgb(line)));
+                }
+                for (label, action) in items {
+                    let sub = match action {
+                        Action::Sort(_) => Some(Sub::Sort),
+                        Action::Edit(Edit::Color(_)) => Some(Sub::Color),
+                        _ => None,
+                    };
+                    let danger = matches!(action, Action::Edit(Edit::Delete));
+                    let red = if self.dark { 0xff929a } else { 0xb42336 };
+                    let danger_bg = if self.dark { 0x50232f } else { 0xffeded };
+                    menu = menu.child(
+                        div()
+                            .id(label)
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(9.))
+                            .px_3()
+                            .cursor_pointer()
+                            .gap(px(10.))
+                            .text_color(rgb(if danger { red } else { ink }))
+                            .hover(move |s| s.bg(rgb(if danger { danger_bg } else { hover_bg })))
+                            .child(
+                                svg()
+                                    .data(icons::menu(action))
+                                    .size(px(19.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(if danger { red } else { gray })),
+                            )
+                            .child(label)
+                            .when(sub.is_some(), |d| {
+                                d.child(div().flex_1()).child(
+                                    svg()
+                                        .data(icons::CHEVRON_RIGHT)
+                                        .size(px(17.))
+                                        .text_color(rgb(gray)),
+                                )
+                            })
+                            .when(sub.is_some() && state.sub == sub, |d| {
+                                d.bg(rgb(hover_bg)).text_color(rgb(if self.dark {
+                                    0x93c5fd
+                                } else {
+                                    ACCENT
+                                }))
+                            })
+                            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                                this.open_sub(sub, e.position.y, cx)
+                            }))
+                            .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                                if sub.is_some() {
+                                    this.open_sub(sub, e.position().y, cx);
+                                    return;
+                                }
+                                if let Err(e) = this.act(action, w, cx) {
+                                    this.message = e.to_string()
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
             }
             let dismiss = || {
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -1075,106 +1843,46 @@ impl Render for Manager {
                         .on_mouse_down(MouseButton::Left, dismiss())
                         .on_mouse_down(MouseButton::Right, dismiss()),
                 )
-                .child(menu);
+                .child(menu)
+                .when_some(state.sub, |d, sub| {
+                    d.child(self.submenu(state, sub, left, size, cx))
+                });
         }
         if let Some(state) = &self.search {
             view = view.child(self.search_dialog(state, w, cx));
         }
-        view.when_some(self.editing.as_ref(), |view, path| {
-            view.child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .occlude()
-                    .bg(rgba(0x0d1c3866))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(410.))
-                            .bg(rgb(surface))
-                            .p_6()
-                            .rounded_xl()
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(path.label())
-                            .child(
-                                div()
-                                    .when(!matches!(path, Edit::Delete), |d| d.truncate())
-                                    .text_color(rgb(gray))
-                                    .child(match path {
-                                        Edit::New { inside: false, .. } => self
-                                            .root
-                                            .get(&self.selected[..self.selected.len() - 1])
-                                            .name(),
-                                        _ => n.name(),
-                                    }),
-                            )
-                            .when_else(
-                                matches!(path, Edit::Delete),
-                                |d| d.child("確定要將此檔案移至資源回收筒嗎？"),
-                                |d| {
-                                    d.child(
-                                        div()
-                                            .border_1()
-                                            .border_color(rgb(ACCENT))
-                                            .rounded_lg()
-                                            .p_2()
-                                            .child(Input::new(&self.input)),
-                                    )
-                                },
-                            )
-                            .child(div().text_color(rgb(0xd34b51)).child(self.message.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap_2()
-                                    .when_some(
-                                        if let Edit::Text(i) = path { *i } else { None },
-                                        |d, i| {
-                                            d.child(btn("刪除這筆文字", Action::RemoveText(i)))
-                                                .child(div().flex_1())
-                                        },
-                                    )
-                                    .child(btn("取消", Action::Cancel))
-                                    .child(btn(
-                                        if matches!(path, Edit::Delete) {
-                                            "移至資源回收筒"
-                                        } else {
-                                            "確定"
-                                        },
-                                        Action::Save,
-                                    )),
-                            ),
-                    ),
-            )
-        })
+        with_editor(view)
     }
 }
 fn main() -> io::Result<()> {
-    let path = match std::env::args_os().nth(1) {
-        Some(path) => PathBuf::from(path),
-        #[cfg(windows)]
-        None => match win::choose_folder()? {
-            Some(p) => p,
-            None => return Ok(()),
-        },
-        #[cfg(not(windows))]
-        None => std::env::current_dir()?,
+    let mut names = workspace::Names::new();
+    let mut history = workspace::history(&mut names);
+    let mut root = if let Some(path) = std::env::args_os().nth(1) {
+        home::open(path.into())?
+    } else {
+        Node::unloaded()
     };
-    #[cfg(not(windows))]
-    let path = path.canonicalize()?;
-    #[cfg(windows)]
-    let path = std::path::absolute(path)?;
-    let mut root = Node::root(path)?;
+    let page = if root.path.as_os_str().is_empty() {
+        Page::Home
+    } else {
+        home::remember(&mut history, &root.path);
+        Page::Files
+    };
+    let pagination = workspace::pagination();
+    root.repaginate(pagination.size(), None);
+    let direction = workspace::direction();
     let saved = workspace::Workspace::load(&mut root);
-    let dark = saved.as_ref().is_some_and(|s| s.dark);
+    let colors = saved.as_ref().map(|s| s.colors.clone()).unwrap_or_default();
+    let orders = saved.as_ref().map(|s| s.orders.clone()).unwrap_or_default();
+    let dark = workspace::theme().unwrap_or_else(|| saved.as_ref().is_some_and(|s| s.dark));
     let (zoom, [x, y], split) = saved
-        .map(|s| (s.zoom.clamp(0.5, 2.), s.offset, s.split.clamp(0., 1.)))
+        .map(|s| {
+            (
+                s.zoom.clamp(0.5, 2.),
+                s.offset_for(direction),
+                s.split.clamp(0., 1.),
+            )
+        })
         .unwrap_or((1., [0., 0.], 0.38));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -1190,11 +1898,35 @@ fn main() -> io::Result<()> {
             move |w, cx| {
                 w.set_window_title("Branchfile");
                 let input = cx.new(|cx| InputState::new(w, cx));
+                let page_input =
+                    cx.new(|cx| InputState::new(w, cx).default_value(pagination.limit.to_string()));
                 let manager = cx.new(|_| Manager {
+                    pagination,
+                    page_input,
+                    glass: Default::default(),
+                    sorting: Default::default(),
+                    colors,
+                    orders,
+                    last_page: page,
+                    transition: None,
+                    shortcut: workspace::shortcut(),
+                    recording: false,
+                    direction,
+                    theme_slide: None,
+                    spotlight: None,
+                    autosave: None,
+                    page,
+                    names,
+                    history,
+                    opened: workspace::now(),
                     search: None,
                     dark,
+                    agent_root: agents::bind(&root.path),
+                    plan: None,
                     root,
+                    folder_key: vec![],
                     selected: vec![],
+                    zoom_motion: None,
                     zoom,
                     offset: point(px(x), px(y)),
                     drag: None,
@@ -1204,17 +1936,45 @@ fn main() -> io::Result<()> {
                     slide: None,
                     reveal: 0.,
                     split,
-                    resizing: false,
+                    resizing: None,
                     serial: 0,
                     editing: None,
+                    picker: Default::default(),
                     message: String::new(),
                 });
-                let session = manager.clone();
-                cx.on_window_closed(move |cx, _| {
-                    if let Err(err) = session.read(cx).save_workspace() {
-                        eprintln!("工作區儲存失敗 {err}");
+                let owner = manager.downgrade();
+                cx.intercept_keystrokes(move |event, w, cx| {
+                    let _ =
+                        owner.update(cx, |this, cx| this.shortcut_event(&event.keystroke, w, cx));
+                })
+                .detach();
+                manager.update(cx, |this, cx| {
+                    cx.subscribe(
+                        &this.input,
+                        |this, _, event: &base::input::InputEvent, cx| {
+                            if matches!(event, base::input::InputEvent::Change) {
+                                this.sync_picker(cx);
+                            }
+                        },
+                    )
+                    .detach();
+                    cx.on_app_quit(|this, _| {
+                        this.unload_workspace();
+                        std::future::ready(())
+                    })
+                    .detach();
+                });
+                // Retain the manager through window teardown, then release it immediately.
+                let id = w.window_handle().window_id();
+                let mut session = Some(manager.clone());
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == id
+                        && let Some(owner) = session.take()
+                    {
+                        owner.update(cx, |this, _| this.unload_workspace());
+                        drop(owner);
+                        cx.quit();
                     }
-                    cx.quit()
                 })
                 .detach();
                 manager
@@ -1233,6 +1993,7 @@ fn paged_layout_centers_parent_and_preserves_index() {
         folder: true,
         length: 0,
         modified: String::new(),
+        page_size: PAGE,
         page: 1,
         children: Some(
             (0..PAGE + 2)
@@ -1242,6 +2003,7 @@ fn paged_layout_centers_parent_and_preserves_index() {
                     folder: false,
                     length: 0,
                     modified: String::new(),
+                    page_size: PAGE,
                     page: 0,
                     children: None,
                 })
@@ -1281,6 +2043,7 @@ fn text_siblings_have_their_own_rows() {
         folder: false,
         length: 0,
         modified: String::new(),
+        page_size: PAGE,
         page: 0,
         children: None,
     };
@@ -1310,8 +2073,8 @@ fn panel_preserves_both_panes() {
 #[::core::prelude::v1::test]
 fn fixed_label_sizes_scale_with_canvas() {
     for z in [0.5, 1., 1.5, 2.] {
-        assert_eq!(label_size(z, false), size(px(264. * z), px(56. * z)));
-        assert_eq!(label_size(z, true), size(px(264. * z), px(44. * z)));
+        assert_eq!(label_size(z, false), size(px(320. * z), px(56. * z)));
+        assert_eq!(label_size(z, true), size(px(320. * z), px(44. * z)));
     }
 }
 
@@ -1336,4 +2099,95 @@ fn preview_slide_reverses_without_jumping() {
     assert_eq!(close.sample(mid), (visible, false));
     assert!(close.sample(mid + Duration::from_millis(90)).0 < visible);
     assert_eq!(close.sample(mid + Duration::from_millis(180)), (0., true));
+}
+
+#[::core::prelude::v1::test]
+fn menu_groups_follow_selection() {
+    let mut node = Node {
+        path: "Cargo.toml".into(),
+        folder: false,
+        notes: vec![],
+        length: 0,
+        modified: String::new(),
+        page_size: PAGE,
+        page: 0,
+        children: None,
+    };
+    let groups = context_groups(&node, Some((PAGE, PAGE * 2 + 1)));
+    assert_eq!(
+        groups.iter().map(Vec::len).collect::<Vec<_>>(),
+        [3, 3, 2, 2, 3, 1]
+    );
+    assert!(matches!(groups[5][0].1, Action::Edit(Edit::Delete)));
+    node.folder = true;
+    for group in groups
+        .iter()
+        .chain(context_groups(&node, Some((PAGE, PAGE * 2 + 1))).iter())
+    {
+        for (_, action) in group {
+            assert!(icons::menu(*action).starts_with(b"<svg"));
+        }
+    }
+    let root = context_groups(&node, None);
+    assert_eq!(
+        root.iter().map(Vec::len).collect::<Vec<_>>(),
+        [2, 2, 2, 2, 2]
+    );
+    assert!(matches!(
+        root[2][0].1,
+        Action::Edit(Edit::New { inside: true, .. })
+    ));
+    assert_eq!(context_groups(&node, Some((0, 1)))[2].len(), 4);
+}
+
+#[::core::prelude::v1::test]
+fn zoom_motion_is_smooth_and_keeps_anchor() {
+    let start = Instant::now();
+    let anchor = point(px(90.), px(-72.));
+    let m = ZoomMotion {
+        start,
+        from: 1.,
+        target: 1.5,
+        anchor,
+    };
+    let mut zoom = 1.;
+    let mut offset = Point::default();
+    for t in [16, 48, 96, 180] {
+        let next = m.sample(start + std::time::Duration::from_millis(t));
+        assert!(next > zoom && next <= 1.5);
+        let d = next - zoom;
+        zoom_at(&mut offset, &mut zoom, d, anchor);
+        assert!((f32::from((anchor - offset).x) / zoom - 90.).abs() < 0.001);
+    }
+    assert_eq!(zoom, 1.5);
+}
+
+#[::core::prelude::v1::test]
+fn mixed_rows_keep_visible_gap() {
+    let mut root = Node::unloaded();
+    let kinds = [true, true, false, false, true, false];
+    root.children = Some(
+        kinds
+            .iter()
+            .map(|&folder| Node {
+                folder,
+                ..Node::unloaded()
+            })
+            .collect(),
+    );
+    for direction in [Direction::Left, Direction::Right] {
+        let (cards, _) = direction.arrange(&root, px(600.));
+        for (pair, types) in cards[1..].windows(2).zip(kinds.windows(2)) {
+            let half = |folder: bool| if folder { H / 2. } else { SHORT_H / 2. };
+            assert_eq!(pair[1].y - pair[0].y - half(types[0]) - half(types[1]), 12.);
+        }
+    }
+    let children = root.children.as_mut().unwrap();
+    children[0].children = Some(vec![Node {
+        folder: false,
+        ..Node::unloaded()
+    }]);
+    let (cards, _) = Direction::Right.arrange(&root, px(600.));
+    assert_eq!(cards[1].y, cards[2].y);
+    assert_eq!(cards[3].y - cards[1].y, H + ROW_GAP);
 }

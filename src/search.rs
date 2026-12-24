@@ -1,4 +1,4 @@
-use super::{Action, Manager, Node, PAGE, STRIDE, W, icons, layout, map_pivot, reader, tree};
+use super::{Action, Manager, Node, STRIDE, W, icons, reader, tree};
 use gpui_kit::{
     base::{
         Input,
@@ -18,7 +18,133 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) enum Kind {
+    #[default]
+    All,
+    Folder,
+    Document,
+    Code,
+    Picture,
+    Media,
+    Archive,
+    Other,
+}
+pub(crate) fn kind(path: &Path, folder: bool) -> Kind {
+    if folder {
+        return Kind::Folder;
+    }
+    match path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "doc" | "docx" | "rtf" | "txt" | "md" | "markdown" | "pdf" | "ppt" | "pptx" | "pptm"
+        | "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "ods" | "odt" | "odp" | "epub" => {
+            Kind::Document
+        }
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg" | "avif" | "heic" | "ico"
+        | "tiff" | "tif" => Kind::Picture,
+        "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" | "wmv" | "mpeg" | "mpg" | "mp3" | "wav"
+        | "m4a" | "ogg" | "flac" | "aac" => Kind::Media,
+        "zip" | "rar" | "7z" | "bz2" | "tar" | "gz" | "xz" | "jar" | "war" | "apk" => Kind::Archive,
+        "py" | "pyw" | "pyi" | "pyx" | "ipynb" | "js" | "mjs" | "cjs" | "ts" | "jsx" | "tsx"
+        | "css" | "html" | "htm" | "json" | "jsonl" | "xml" | "yaml" | "yml" | "toml" | "rs"
+        | "go" | "c" | "cpp" | "h" | "hpp" | "cs" | "java" | "php" | "kt" | "vue" | "svelte"
+        | "swift" | "dart" | "rb" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "sql" => Kind::Code,
+        _ => Kind::Other,
+    }
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Rank,
+    Name,
+    Size,
+    Date,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Filter {
+    kind: Kind,
+    days: u32,
+    sort: Sort,
+    reverse: bool,
+}
+#[derive(Clone, Copy)]
+enum Change {
+    Kind(Kind),
+    Days(u32),
+    Order(Sort),
+    Reset,
+}
+impl Filter {
+    fn apply(&mut self, change: Change) {
+        match change {
+            Change::Kind(k) => self.kind = k,
+            Change::Days(days) => self.days = days,
+            Change::Order(key) => *self = self.sorted(key),
+            Change::Reset => *self = Self::default(),
+        }
+    }
+    fn sorted(self, key: Sort) -> Self {
+        Self {
+            sort: key,
+            reverse: key != Sort::Rank && self.sort == key && !self.reverse,
+            ..self
+        }
+    }
+    fn indices(self, hits: &[Hit], now: std::time::SystemTime) -> Vec<usize> {
+        let cutoff = now - Duration::from_secs(self.days as u64 * 86400);
+        let mut rows: Vec<_> = hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                (self.kind == Kind::All || self.kind == h.kind)
+                    && (self.days == 0 || h.time.is_some_and(|t| t >= cutoff))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.sort != Sort::Rank {
+            rows.sort_by(|&i, &j| {
+                let (a, b) = (&hits[i], &hits[j]);
+                let order = match self.sort {
+                    Sort::Name => a.lower.cmp(&b.lower),
+                    Sort::Date => b.time.cmp(&a.time),
+                    Sort::Size => {
+                        if a.folder != b.folder {
+                            return a.folder.cmp(&b.folder);
+                        }
+                        b.bytes.cmp(&a.bytes)
+                    }
+                    Sort::Rank => unreachable!(),
+                };
+                if self.reverse { order.reverse() } else { order }
+            });
+        }
+        rows
+    }
+}
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    for unit in ["KB", "MB", "GB", "TB"] {
+        value /= 1024.;
+        if value < 1024. || unit == "TB" {
+            return format!("{value:.1} {unit}");
+        }
+    }
+    unreachable!()
+}
+
 struct Hit {
+    lower: String,
+    kind: Kind,
+    time: Option<std::time::SystemTime>,
+    bytes: u64,
     path: PathBuf,
     name: String,
     parent: String,
@@ -33,13 +159,34 @@ struct Results {
 }
 
 pub struct Search {
+    pub(super) closing: Option<super::Slide>,
+    opened: std::time::Instant,
     input: Entity<InputState>,
     pub body: bool,
     cancel: Arc<AtomicBool>,
     results: Arc<Results>,
+    filter: Filter,
+    visible: Arc<Vec<usize>>,
+    generation: usize,
     busy: bool,
     error: String,
     _events: Subscription,
+}
+impl Search {
+    fn refresh(&mut self) {
+        self.generation += 1;
+        self.visible = Arc::new(
+            self.filter
+                .indices(&self.results.hits, std::time::SystemTime::now()),
+        );
+    }
+    fn progress(&self, now: std::time::Instant) -> f32 {
+        if let Some(slide) = &self.closing {
+            return slide.sample(now).0;
+        }
+        let t = (now.duration_since(self.opened).as_secs_f32() / 0.20).min(1.);
+        1. - (1. - t).powi(3)
+    }
 }
 impl Drop for Search {
     fn drop(&mut self) {
@@ -151,6 +298,10 @@ fn scan(root: &Path, query: &str, body: bool, cancel: &AtomicBool) -> Results {
                 parent.into_owned()
             };
             result.hits.push(Hit {
+                lower,
+                kind: kind(&path, m.is_dir()),
+                time: m.modified().ok(),
+                bytes: m.len(),
                 path,
                 name,
                 parent,
@@ -170,7 +321,7 @@ fn scan(root: &Path, query: &str, body: bool, cancel: &AtomicBool) -> Results {
     result
 }
 
-fn reveal(root: &mut Node, path: &Path) -> io::Result<Vec<usize>> {
+fn reveal(root: &mut Node, path: &Path, orders: &crate::order::Orders) -> io::Result<Vec<usize>> {
     let missing = || io::Error::other("項目已移動或無法存取，請重新搜尋");
     let relative = path.strip_prefix(&root.path).map_err(|_| missing())?;
     let mut key = vec![];
@@ -183,12 +334,13 @@ fn reveal(root: &mut Node, path: &Path) -> io::Result<Vec<usize>> {
             return Err(missing());
         }
         node.expand()?;
+        orders.apply(node);
         let children = node.children.as_mut().unwrap();
         let index = children
             .iter()
             .position(|n| n.path.file_name() == Some(name))
             .ok_or_else(missing)?;
-        node.page = index / PAGE;
+        node.page = index / node.page_size;
         key.push(index);
         node = &mut children[index];
         if node.path.is_symlink() {
@@ -210,16 +362,31 @@ impl Manager {
             },
         );
         input.update(cx, |s, cx| s.focus(w, cx));
+        self.spotlight = None;
         self.search = Some(Search {
+            closing: None,
+            opened: std::time::Instant::now(),
             input,
             body: false,
             cancel: Arc::default(),
             results: Arc::default(),
+            filter: Default::default(),
+            visible: Arc::default(),
+            generation: 0,
             busy: false,
             error: String::new(),
             _events: events,
         });
         self.query(cx);
+    }
+    fn filter_search(&mut self, change: Change, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.search {
+            s.filter.apply(change);
+            s.error.clear();
+            s.refresh();
+            s.input.update(cx, |i, cx| i.focus(w, cx));
+            cx.notify();
+        }
     }
     pub fn query(&mut self, cx: &mut Context<Self>) {
         let Some(s) = &mut self.search else { return };
@@ -229,6 +396,7 @@ impl Manager {
         s.busy = true;
         s.error.clear();
         s.results = Arc::default();
+        s.refresh();
         let root = self.root.path.clone();
         let q = s.input.read(cx).value().to_string();
         let body = s.body;
@@ -250,6 +418,7 @@ impl Manager {
                     && Arc::ptr_eq(&cancel, &s.cancel)
                 {
                     s.results = Arc::new(results);
+                    s.refresh();
                     s.busy = false;
                     cx.notify();
                 }
@@ -258,42 +427,74 @@ impl Manager {
         .detach();
         cx.notify();
     }
+    pub(super) fn close_search(&mut self) {
+        if let Some(s) = &mut self.search
+            && s.closing.is_none()
+        {
+            let now = std::time::Instant::now();
+            s.closing = Some(super::Slide {
+                start: now,
+                from: s.progress(now),
+                opening: false,
+            });
+        }
+    }
     fn jump(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) {
         let Some(s) = &mut self.search else { return };
-        let Some(hit) = s.results.hits.get(i) else {
+        if s.closing.is_some() {
+            return;
+        }
+        let Some(hit) = s
+            .visible
+            .get(i)
+            .and_then(|&index| s.results.hits.get(index))
+        else {
             return;
         };
+        self.folder_key.clear();
         self.selected.clear();
-        match reveal(&mut self.root, &hit.path) {
+        match reveal(&mut self.root, &hit.path, &self.orders) {
             Err(e) => s.error = e.to_string(),
             Ok(key) => {
                 self.selected = key;
-                self.search = None;
+                self.spotlight = Some((
+                    self.root.get(&self.selected).path.clone(),
+                    std::time::Instant::now(),
+                ));
+                self.close_search();
                 self.preview = None;
                 self.reveal = 0.;
                 self.slide = None;
-                let mut cards = vec![];
-                let y = layout(&self.root, vec![], None, &mut 0., &mut cards);
-                let depth = cards.iter().map(|c| c.x).fold(0., f32::max);
-                let pivot = map_pivot(depth, self.map_width(w) / 2.);
+                let (cards, pivot) = self.direction.arrange(&self.root, self.map_width(w) / 2.);
                 if let Some(c) = cards
                     .iter()
                     .find(|c| c.index == self.selected && c.text.is_none())
                 {
+                    self.zoom_motion = None;
                     self.offset = point(
                         (pivot - px(c.x * STRIDE + W / 2.)) * self.zoom,
-                        px((y - c.y) * self.zoom),
+                        px(-c.y * self.zoom),
                     );
                 }
             }
         }
+        self.schedule_save(cx);
         cx.notify();
     }
 
-    pub fn search_dialog(&self, s: &Search, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub fn search_dialog(&self, s: &Search, w: &mut Window, cx: &Context<Self>) -> AnyElement {
+        let progress = if cx.reduce_motion() {
+            1.
+        } else {
+            s.progress(std::time::Instant::now())
+        };
+        if progress < 1. {
+            w.request_animation_frame();
+        }
         let pal = reader::palette(self.dark);
         let results = s.results.clone();
-        let n = results.hits.len();
+        let visible = s.visible.clone();
+        let n = visible.len();
         let owner = cx.entity().downgrade();
         let size = w.viewport_size();
         let status = if !s.error.is_empty() {
@@ -303,35 +504,49 @@ impl Manager {
         } else if results.skipped > 0 {
             format!("{n} 個結果 · {} 項無法讀取", results.skipped)
         } else {
-            format!("{n} 個結果")
+            if n < results.hits.len() {
+                format!("顯示 {n} / {} 個結果", results.hits.len())
+            } else {
+                format!("{n} 個結果")
+            }
         };
-        let list = uniform_list("search-results", n, move |range, _, _| {
+        let dark = self.dark;
+        let focused = s.input.read(cx).focus_handle(cx).is_focused(w);
+        let spinning = s.busy && !cx.reduce_motion();
+        if spinning {
+            w.request_animation_frame();
+        }
+        let angle = if spinning {
+            s.opened.elapsed().as_secs_f32() * std::f32::consts::TAU / 0.85
+        } else {
+            0.
+        };
+        let hover_tint = rgba(if dark { 0x80baff18 } else { 0x2563eb10 });
+        let wide = size.width > px(660.);
+        let list = uniform_list(("search-results", s.generation), n, move |range, _, _| {
             range
                 .map(|i| {
-                    let h = &results.hits[i];
+                    let h = &results.hits[visible[i]];
                     let owner = owner.clone();
                     div()
                         .id(("result", i))
                         .w_full()
-                        .h(px(58.))
+                        .h(px(62.))
                         .flex()
                         .items_center()
                         .gap_3()
                         .px_3()
                         .rounded_lg()
                         .cursor_pointer()
-                        .hover(move |d| d.bg(rgb(pal.hover_bg)))
-                        .child(
+                        .hover(move |d| d.bg(hover_tint))
+                        .child({
+                            let (glyph, color) = icons::item(&h.path, h.folder, dark);
                             svg()
-                                .data(if h.folder {
-                                    icons::FOLDER
-                                } else {
-                                    icons::file(&h.path)
-                                })
-                                .size(px(21.))
+                                .data(glyph)
+                                .size(px(26.))
                                 .flex_shrink_0()
-                                .text_color(rgb(pal.ink)),
-                        )
+                                .text_color(rgb(color))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -352,12 +567,29 @@ impl Manager {
                                         .child(h.parent.clone()),
                                 ),
                         )
+                        .when(wide, |d| {
+                            d.child(
+                                div()
+                                    .w(px(88.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(pal.gray))
+                                    .child(if h.folder {
+                                        "—".to_string()
+                                    } else {
+                                        file_size(h.bytes)
+                                    }),
+                            )
+                        })
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_color(rgb(pal.gray))
+                                .w(px(if wide { 145. } else { 88. }))
                                 .text_size(px(12.))
-                                .child(h.modified.clone()),
+                                .text_color(rgb(pal.gray))
+                                .child(if wide {
+                                    h.modified.clone()
+                                } else {
+                                    h.modified.chars().take(10).collect()
+                                }),
                         )
                         .on_click(move |_, w, cx| {
                             let _ = owner.update(cx, |this, cx| this.jump(i, w, cx));
@@ -368,6 +600,95 @@ impl Manager {
         .flex_1()
         .w_full()
         .min_h_0();
+        let blue = if dark { 0x93c5fd } else { super::ACCENT };
+        let f = s.filter;
+        let chip = |label: &'static str, active: bool, next: Change| {
+            div()
+                .id(label)
+                .flex_shrink_0()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(if active {
+                    rgba((blue << 8) | 0x62)
+                } else {
+                    rgba(0)
+                })
+                .px_3()
+                .py_1()
+                .text_size(px(13.))
+                .cursor_pointer()
+                .text_color(rgb(if active { blue } else { pal.gray }))
+                .bg(rgb(if active { pal.hover_bg } else { pal.canvas_bg }))
+                .hover(move |d| d.bg(rgb(if active { pal.hover_bg } else { pal.control })))
+                .child(label)
+                .on_click(cx.listener(move |this, _, w, cx| this.filter_search(next, w, cx)))
+        };
+        let mut kinds = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .text_color(rgb(pal.gray))
+            .child("檔案類型");
+        for (kind, label) in [
+            (Kind::All, "全部"),
+            (Kind::Folder, "資料夾"),
+            (Kind::Document, "文件"),
+            (Kind::Code, "程式碼"),
+            (Kind::Picture, "圖片"),
+            (Kind::Media, "影音"),
+            (Kind::Archive, "壓縮檔"),
+            (Kind::Other, "其他"),
+        ] {
+            kinds = kinds.child(chip(label, kind == f.kind, Change::Kind(kind)));
+        }
+        let mut dates = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .text_color(rgb(pal.gray))
+            .child("修改時間");
+        for (days, label) in [
+            (0, "不限"),
+            (1, "24 小時內"),
+            (7, "近 7 天"),
+            (30, "近 30 天"),
+        ] {
+            dates = dates.child(chip(label, days == f.days, Change::Days(days)));
+        }
+        let header = |label: &'static str, sort: Sort| {
+            let active = f.sort == sort;
+            let up = (sort == Sort::Name) != f.reverse;
+            let next = Change::Order(sort);
+            div()
+                .id(label)
+                .cursor_pointer()
+                .rounded_md()
+                .px_1()
+                .py_1()
+                .text_color(rgb(if active { blue } else { pal.gray }))
+                .hover(move |d| d.bg(hover_tint))
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(label)
+                .when(sort != Sort::Rank, |d| {
+                    let glyph: &'static [u8] = if !active {
+                        include_bytes!("../assets/material/unfold_more.svg")
+                    } else if up {
+                        include_bytes!("../assets/material/arrow_upward.svg")
+                    } else {
+                        include_bytes!("../assets/material/arrow_downward.svg")
+                    };
+                    d.child(svg().data(glyph).size(px(14.)).text_color(rgb(if active {
+                        blue
+                    } else {
+                        pal.gray
+                    })))
+                })
+                .on_click(cx.listener(move |this, _, w, cx| this.filter_search(next, w, cx)))
+        };
         div()
             .absolute()
             .size_full()
@@ -375,91 +696,166 @@ impl Manager {
             .items_center()
             .justify_center()
             .occlude()
-            .bg(rgba(0x07152680))
+            .opacity(progress)
+            .bg(rgba(0x04102091))
             .child(div().absolute().size_full().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.search = None;
+                    this.close_search();
                     cx.notify();
                 }),
             ))
             .child(
                 div()
                     .relative()
+                    .top(px(18. * (1. - progress)))
                     .occlude()
-                    .w(px(680.).min(size.width * 0.88))
-                    .h(px(540.).min(size.height * 0.75))
+                    .w(px(780.).min(size.width * 0.92))
+                    .h(px(646.).min(size.height * 0.82))
                     .bg(rgb(pal.surface))
                     .border_1()
                     .border_color(rgb(pal.line))
-                    .rounded_xl()
+                    .rounded(px(20.))
+                    .overflow_hidden()
                     .shadow_lg()
-                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                         if e.keystroke.key == "escape" {
-                            this.search = None;
+                            this.close_search();
                             cx.notify();
                         }
                     }))
                     .child(
                         div()
+                            .w_full()
+                            .h(px(64.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
+                            .px(px(20.))
+                            .border_b_1()
+                            .border_color(rgb(pal.line))
+                            .child(
+                                svg()
+                                    .data(icons::SEARCH)
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(if focused { blue } else { pal.gray })),
+                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(rgb(if self.dark {
-                                        0x93c5fd
-                                    } else {
-                                        super::ACCENT
-                                    }))
-                                    .p_2()
+                                    .text_size(px(16.))
                                     .child(Input::new(&s.input)),
                             )
-                            .child(self.button(
-                                if s.body { "✓ 含內文" } else { "含內文" },
-                                Action::SearchBody,
-                                cx,
-                            ))
-                            .child(self.button("關閉搜尋", Action::CloseSearch, cx)),
+                            .child(
+                                div()
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .when(s.busy, |d| d.child(search_spinner(blue, angle))),
+                            ),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_h_0()
                             .flex()
-                            .justify_between()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(rgb(pal.line))
-                            .text_color(rgb(pal.gray))
-                            .child(status)
-                            .child("最後修改時間"),
-                    )
-                    .when_else(
-                        n > 0,
-                        |d| d.child(list),
-                        |d| {
-                            d.child(
+                            .flex_col()
+                            .gap_2()
+                            .px(px(20.))
+                            .py_3()
+                            .child(kinds)
+                            .child(dates.child(div().flex_1()).child(self.button(
+                                "含內文",
+                                Action::SearchBody,
+                                cx,
+                            )))
+                            .child(
                                 div()
-                                    .flex_1()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .text_color(rgb(pal.gray))
-                                    .child(if s.busy {
-                                        "正在搜尋工作區…"
-                                    } else {
-                                        "找不到符合的項目"
-                                    }),
+                                    .gap_3()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgb(pal.control))
+                                    .rounded_lg()
+                                    .text_size(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(header("相關度", Sort::Rank))
+                                            .child(header("名稱", Sort::Name))
+                                            .when(!wide, |d| d.child(header("大小", Sort::Size))),
+                                    )
+                                    .when(wide, |d| {
+                                        d.child(div().w(px(88.)).child(header("大小", Sort::Size)))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(if wide { 145. } else { 88. }))
+                                            .child(header("修改日期", Sort::Date)),
+                                    ),
                             )
-                        },
+                            .when_else(
+                                n > 0,
+                                |d| d.child(list),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(pal.gray))
+                                            .child(if s.busy {
+                                                "正在搜尋工作區…"
+                                            } else {
+                                                "找不到符合的項目"
+                                            }),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .border_t_1()
+                                    .border_color(rgb(pal.line))
+                                    .pt_3()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(pal.gray))
+                                    .child(div().flex_1().truncate().child(status))
+                                    .when(f != Filter::default() || s.body, |d| {
+                                        d.child(
+                                            div()
+                                                .id("clear-filters")
+                                                .cursor_pointer()
+                                                .text_color(rgb(blue))
+                                                .child("重設篩選")
+                                                .on_click(cx.listener(|this, _, w, cx| {
+                                                    let body = this
+                                                        .search
+                                                        .as_ref()
+                                                        .is_some_and(|s| s.body);
+                                                    this.filter_search(Change::Reset, w, cx);
+                                                    if body {
+                                                        if let Some(s) = &mut this.search {
+                                                            s.body = false;
+                                                        }
+                                                        this.query(cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .when(wide, |d| d.child("Enter 前往首筆　 Esc 關閉")),
+                            ),
                     ),
             )
             .into_any_element()
@@ -474,7 +870,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("branch-search-{}", std::process::id()));
         let folder = dir.join("z").join("相簿");
         fs::create_dir_all(&folder).unwrap();
-        for i in 0..PAGE {
+        for i in 0..tree::PAGE {
             fs::create_dir_all(dir.join(format!("{i:02}"))).unwrap();
             fs::write(folder.join(format!("{i:02}.txt")), "").unwrap();
         }
@@ -493,16 +889,111 @@ mod tests {
         fs::write(&path, format!("{}旅行TaIPEI", "a".repeat(32767))).unwrap();
         assert!(contains(&path, "a旅行taipei", &stop).unwrap());
         let mut root = Node::root(dir.clone()).unwrap();
-        let key = reveal(&mut root, &hits[0].path).unwrap();
+        let key = reveal(&mut root, &hits[0].path, &Default::default()).unwrap();
         assert_eq!(root.page, 1);
         assert_eq!(root.get(&key[..2]).page, 1);
         assert_eq!(root.get(&key).path, path);
         let mut cards = vec![];
-        layout(&root, vec![], None, &mut 0., &mut cards);
+        crate::layout(&root, vec![], None, &mut 0., &mut cards);
         assert!(cards.iter().any(|c| c.index == key));
-        assert!(reveal(&mut root, &dir.join("missing")).is_err());
+        for (size, expected) in [(5, 2), (usize::MAX, 0)] {
+            root.repaginate(size, None);
+            let found = reveal(&mut root, &path, &Default::default()).unwrap();
+            assert_eq!(root.page, expected);
+            assert_eq!(root.get(&found[..2]).page, expected);
+        }
+        let mut order = crate::order::Orders::default();
+        assert!(order.reorder(&mut root, key[0], 0));
+        let new_key = reveal(&mut root, &path, &order).unwrap();
+        assert_eq!(new_key[0], 0);
+        assert_eq!(root.get(&new_key).path, path);
+        assert_eq!(root.page, 0);
+        assert!(reveal(&mut root, &dir.join("missing"), &Default::default()).is_err());
         stop.store(true, Ordering::Relaxed);
         assert!(scan(&dir, "", false, &stop).hits.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[::core::prelude::v1::test]
+fn combined_filters_and_sort_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now();
+    for (name, len, days) in [
+        ("z.PY", 3, 0),
+        ("A.rs", 15, 2),
+        ("old.py", 1, 10),
+        ("photo.jpg", 9, 1),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, vec![0; len]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(days * 86400))
+            .unwrap();
+    }
+    fs::create_dir(dir.path().join("fake.py")).unwrap();
+    let hits = scan(dir.path(), "", false, &AtomicBool::new(false)).hits;
+    let names = |filter: Filter| {
+        filter
+            .indices(&hits, now)
+            .into_iter()
+            .map(|i| hits[i].name.as_str())
+            .collect::<Vec<_>>()
+    };
+    let f = Filter {
+        kind: Kind::Code,
+        days: 7,
+        ..Default::default()
+    };
+    assert_eq!(names(f.sorted(Sort::Name)), ["A.rs", "z.PY"]);
+    assert_eq!(names(f.sorted(Sort::Size)), ["A.rs", "z.PY"]);
+    assert_eq!(
+        names(f.sorted(Sort::Size).sorted(Sort::Size)),
+        ["z.PY", "A.rs"]
+    );
+    assert_eq!(names(f.sorted(Sort::Date)), ["z.PY", "A.rs"]);
+    assert_eq!(
+        names(Filter {
+            kind: Kind::Folder,
+            ..Filter::default()
+        }),
+        ["fake.py"]
+    );
+    assert_eq!(names(Filter::default()).len(), 5);
+}
+
+#[::core::prelude::v1::test]
+fn sequential_search_controls_compose() {
+    let mut f = Filter::default();
+    f.apply(Change::Kind(Kind::Document));
+    f.apply(Change::Days(7));
+    f.apply(Change::Order(Sort::Size));
+    assert!(f.kind == Kind::Document && f.days == 7 && f.sort == Sort::Size);
+    f.apply(Change::Reset);
+    assert!(f == Filter::default());
+}
+
+fn search_spinner(color: u32, angle: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut arc = PathBuilder::stroke(px(2.4));
+            for i in 0..=36 {
+                let theta = angle + i as f32 * std::f32::consts::TAU / 48.;
+                let pos = bounds.center() + point(px(8.5 * theta.cos()), px(8.5 * theta.sin()));
+                if i == 0 {
+                    arc.move_to(pos)
+                } else {
+                    arc.line_to(pos)
+                }
+            }
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size_full()
 }

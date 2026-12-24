@@ -1,49 +1,162 @@
 use std::path::Path;
+// Google Material Icons, Round, Apache-2.0.
+pub const HOME: &[u8] = include_bytes!("../assets/material/home.svg");
+pub const FOLDER_OPEN: &[u8] = include_bytes!("../assets/material/folder_open.svg");
+pub const SETTINGS: &[u8] = include_bytes!("../assets/material/settings.svg");
+pub const SEARCH: &[u8] = include_bytes!("../assets/material/search.svg");
+pub const CLOSE: &[u8] = include_bytes!("../assets/material/close.svg");
+pub const CHEVRON_LEFT: &[u8] = include_bytes!("../assets/material/chevron_left.svg");
+pub const CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/material/chevron_right.svg");
+pub const ADD: &[u8] = include_bytes!("../assets/material/add.svg");
+pub const REMOVE: &[u8] = include_bytes!("../assets/material/remove.svg");
+pub const CHECK: &[u8] = include_bytes!("../assets/material/check.svg");
+pub const FOLDER: &[u8] = include_bytes!("../assets/material/folder.svg");
 
-// Monochrome 24-unit line drawings. GPUI applies the same ink to every type.
-macro_rules! glyph {
-    ($path:literal) => {
-        concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d=""#, $path, r#""/></svg>"#).as_bytes()
-    };
+pub fn folder_color(dark: bool) -> u32 {
+    if dark { 0xffd54f } else { 0xe9a400 }
 }
-pub const FOLDER: &[u8] = glyph!("M2 6Q2 4 4 4H10L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z");
-pub const CLOSE: &[u8] = glyph!("M6 6L18 18M18 6L6 18");
-pub fn file(path: &Path) -> &'static [u8] {
+pub fn item(path: &Path, folder: bool, dark: bool) -> (&'static [u8], u32) {
+    if folder {
+        return (FOLDER, folder_color(dark));
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "txt" | "log" => glyph!("M5 2h10l4 4v16H5z M14 2v5h5 M8 11h8 M8 15h8 M8 19h4"),
-        "doc" | "docx" | "odt" | "rtf" => glyph!("M5 2h14v20H5z M7.5 8l2 8 2.5-6 2.5 6 2-8"),
-        "json" | "jsonl" | "json5" => glyph!(
-            "M9 3Q6 3 6 6v3q0 3-3 3 3 0 3 3v3q0 3 3 3 M15 3q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3 M12 9v.5 M12 14v.5"
+    let (data, light, night): (&'static [u8], u32, u32) = match ext.as_str() {
+        "txt" | "log" => (
+            include_bytes!("../assets/material/article.svg"),
+            0x475569,
+            0xcbd5e1,
         ),
-        "csv" | "xls" | "xlsx" | "ods" | "tsv" => {
-            glyph!("M3 4h18v16H3z M3 9h18 M3 14h18 M9 9v11 M15 9v11")
-        }
-        "pdf" => glyph!("M5 2h14v20H5z M7 17C15 10 13 4 11 6S13 16 17 15 8 11 7 17Z"),
-        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "tiff" | "avif" | "heic" => {
-            glyph!("M2 4h20v16H2z M2 17l6-6 6 6 4-4 4 4 M17 8a1.5 1.5 0 1 0 0 .1")
-        }
-        "mp3" | "wav" | "ogg" | "flac" | "m4a" => {
-            glyph!("M9 18V6l11-3v12 M9 10l11-3 M9 18a3 2.5 0 1 1 0-.1 M20 15a3 2.5 0 1 1 0-.1")
-        }
-        "mp4" | "mov" | "avi" | "mkv" | "webm" => glyph!("M2 5h20v14H2z M10 9l5 3-5 3z"),
-        "zip" | "rar" | "tar" | "gz" | "7z" | "xz" => glyph!("M2 4h20v4H2z M4 8v12h16V8 M9 12h6"),
-        "ppt" | "pptx" | "odp" => glyph!("M3 4h18v12H3z M12 16v5 M8 21l4-3 4 3 M7 12l4-4 3 3 3-3"),
-        "md" | "markdown" => glyph!("M2 5h20v14H2z M5 15V9l3 4 3-4v6 M17 9v6l-2-2m2 2 2-2"),
-        "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "html" | "css" | "xml" | "c" | "cpp" | "go"
-        | "java" | "sh" | "yaml" | "yml" | "toml" => {
-            glyph!("M7 7l-5 5 5 5 M17 7l5 5-5 5 M14 4l-4 16")
-        }
-        _ => glyph!("M5 2h9l5 5v15H5z M14 2v5h5"),
-    }
+        "doc" | "docx" | "odt" | "rtf" | "docm" => (
+            include_bytes!("../assets/material/description.svg"),
+            0x1456ba,
+            0x76baff,
+        ),
+        "json" | "jsonl" | "json5" => (
+            include_bytes!("../assets/material/data_object.svg"),
+            0x995500,
+            0xffd166,
+        ),
+        "csv" | "xls" | "xlsx" | "ods" | "tsv" | "xlsm" => (
+            include_bytes!("../assets/material/table_chart.svg"),
+            0x087448,
+            0x58e4a4,
+        ),
+        "pdf" => (
+            include_bytes!("../assets/material/picture_as_pdf.svg"),
+            0xc62828,
+            0xff8484,
+        ),
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "tiff" | "avif" | "heic" => (
+            include_bytes!("../assets/material/image.svg"),
+            0x7734ba,
+            0xc4a1ff,
+        ),
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" => (
+            include_bytes!("../assets/material/audio_file.svg"),
+            0xac1766,
+            0xff8fc6,
+        ),
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => (
+            include_bytes!("../assets/material/video_file.svg"),
+            0x5935c2,
+            0xaea3ff,
+        ),
+        "zip" | "jar" | "war" | "apk" | "rar" | "tar" | "gz" | "7z" | "xz" => (
+            include_bytes!("../assets/material/folder_zip.svg"),
+            0x975604,
+            0xffb95b,
+        ),
+        "ppt" | "pptx" | "pptm" | "odp" => (
+            include_bytes!("../assets/material/slideshow.svg"),
+            0xc44313,
+            0xff996c,
+        ),
+        "md" | "markdown" => (
+            include_bytes!("../assets/material/notes.svg"),
+            0x065e92,
+            0x81d4fa,
+        ),
+        "js" | "jsx" | "mjs" => (
+            include_bytes!("../assets/material/javascript.svg"),
+            0x996000,
+            0xffda56,
+        ),
+        "html" | "htm" => (
+            include_bytes!("../assets/material/html.svg"),
+            0xc44313,
+            0xff996c,
+        ),
+        "css" => (
+            include_bytes!("../assets/material/css.svg"),
+            0x155cc0,
+            0x85bcff,
+        ),
+        "rs" | "py" | "pyw" | "pyi" | "pyx" | "ipynb" | "h" | "hpp" | "cs" | "php" | "vue"
+        | "svelte" | "kt" | "swift" | "dart" | "rb" | "lua" | "sql" | "ps1" | "bat" | "cmd"
+        | "bash" | "zsh" | "ini" | "cfg" | "conf" | "ts" | "tsx" | "xml" | "c" | "cpp" | "go"
+        | "java" | "sh" | "yaml" | "yml" | "toml" => (
+            include_bytes!("../assets/material/code.svg"),
+            0x006b75,
+            0x5eead4,
+        ),
+        _ => (
+            include_bytes!("../assets/material/insert_drive_file.svg"),
+            0x485970,
+            0xc3cee0,
+        ),
+    };
+    (data, if dark { night } else { light })
 }
 #[test]
 fn icons_follow_extensions() {
-    assert_eq!(file(Path::new("A.DocX")), file(Path::new("b.doc")));
-    assert_ne!(file(Path::new("a.txt")), file(Path::new("a.json")));
-    assert_eq!(file(Path::new("x")), file(Path::new("a.unknown")));
+    for dark in [false, true] {
+        let file = |name: &str| item(Path::new(name), false, dark);
+        assert_eq!(file("A.DocX"), file("b.doc"));
+        assert_ne!(file("a.txt"), file("a.json"));
+        assert_eq!(file("x"), file("a.unknown"));
+        assert_eq!(
+            item(Path::new("folder.doc"), true, dark),
+            (FOLDER, folder_color(dark))
+        );
+        assert_ne!(file("a.xlsx").1, file("a.doc").1);
+        assert_ne!(file("a.pdf").1, file("a.doc").1);
+    }
+}
+
+pub(super) fn menu(action: super::Action) -> &'static [u8] {
+    use super::{Action, Edit};
+    match action {
+        Action::Reveal => FOLDER_OPEN,
+        Action::Edit(Edit::Workspace) => include_bytes!("../assets/material/create_new_folder.svg"),
+        Action::MovePage(delta) => {
+            if delta < 0 {
+                CHEVRON_LEFT
+            } else {
+                CHEVRON_RIGHT
+            }
+        }
+        Action::Preview => include_bytes!("../assets/material/visibility.svg"),
+        Action::Open => include_bytes!("../assets/material/open_in_new.svg"),
+        Action::CopyFile => include_bytes!("../assets/material/content_copy.svg"),
+        Action::CopyPath => include_bytes!("../assets/material/link.svg"),
+        Action::Edit(Edit::Rename) => {
+            include_bytes!("../assets/material/drive_file_rename_outline.svg")
+        }
+        Action::Edit(Edit::New { file: true, .. }) => {
+            include_bytes!("../assets/material/note_add.svg")
+        }
+        Action::Edit(Edit::New { file: false, .. }) => {
+            include_bytes!("../assets/material/create_new_folder.svg")
+        }
+        Action::Edit(Edit::Text(_)) => include_bytes!("../assets/material/post_add.svg"),
+        Action::Edit(Edit::Color(_)) => include_bytes!("../assets/material/palette.svg"),
+        Action::Sort(_) => include_bytes!("../assets/material/sort_by_alpha.svg"),
+        Action::Refresh => include_bytes!("../assets/material/refresh.svg"),
+        Action::Edit(Edit::Delete) => include_bytes!("../assets/material/delete_outline.svg"),
+        _ => unreachable!("action outside context menu"),
+    }
 }

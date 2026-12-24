@@ -180,14 +180,12 @@ impl Lines {
 impl Preview {
     pub fn count(&self) -> Option<String> {
         match &self.view {
-            View::Text(d) => d.gutter.as_ref().map(|(_, n)| format!("{n} 行")),
-            View::Pdf(_, n) => Some(format!("{} / {n}", self.page + 1)),
             View::Sheet { total, .. } => Some(format!("{} / {total}", self.page + 1)),
             _ => None,
         }
     }
 }
-fn picture(pic: &Picture, width: Pixels) -> impl IntoElement {
+pub(crate) fn picture(pic: &Picture, width: Pixels) -> impl IntoElement {
     let s = pic.size(0);
     img(pic.clone())
         .w(width)
@@ -196,7 +194,8 @@ fn picture(pic: &Picture, width: Pixels) -> impl IntoElement {
 }
 impl Manager {
     pub fn reader(&self, p: &Preview, w: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let width = (super::panel(w.viewport_size().width, self.split) - px(48.)).max(px(12.));
+        let width =
+            (super::panel(super::content_width(w), self.split) - px(super::GAP + 36.)).max(px(12.));
         let colors = palette(self.dark);
         let mut pane = div().flex_1().min_h_0().flex().flex_col().p_2();
         let mut scroll = div()
@@ -207,7 +206,7 @@ impl Manager {
             .p_2()
             .text_size(px(15.))
             .line_height(px(26.));
-        if let View::Pdf(_, total) | View::Sheet { total, .. } = &p.view {
+        if let View::Sheet { total, title, .. } = &p.view {
             pane = pane.child(
                 div()
                     .flex()
@@ -223,10 +222,7 @@ impl Manager {
                             .flex_1()
                             .truncate()
                             .text_color(rgb(colors.gray))
-                            .child(match &p.view {
-                                View::Sheet { title, .. } => format!("{title} · 前 500 列 / 40 欄"),
-                                _ => format!("第 {} 頁", p.page + 1),
-                            }),
+                            .child(format!("{title} · 前 500 列 / 40 欄")),
                     )
                     .when(p.page + 1 < *total, |d| {
                         d.child(self.button("›", Action::Turn(1), cx))
@@ -254,7 +250,12 @@ impl Manager {
                         .scrollable(false),
                 )
             }
-            View::Picture(pic) | View::Pdf(pic, _) => scroll = scroll.child(picture(pic, width)),
+            View::Pdf(doc) => {
+                return pane
+                    .child(p.pages.as_ref().unwrap().render(doc, width, cx))
+                    .into_any_element();
+            }
+            View::Picture(pic) => scroll = scroll.child(picture(pic, width)),
             View::Movie(v) => {
                 if let Some(pic) = &v.current {
                     scroll = scroll.child(picture(pic, width))
