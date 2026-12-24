@@ -52,9 +52,9 @@ impl Manager {
                 if self.root.path.as_os_str().is_empty() {
                     return Err("no folder is open in Branchfile".into());
                 }
-                self.show_path(&path, w, cx)
-                    .map(|()| Answer::Done)
-                    .map_err(|e| e.to_string())
+                let shown = self.show_path(&path, w, cx);
+                cx.notify();
+                shown.map(|()| Answer::Done).map_err(|e| e.to_string())
             }
         }
     }

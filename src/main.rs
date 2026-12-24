@@ -22,6 +22,7 @@ mod media;
 mod pages;
 mod preview;
 mod reader;
+mod ripple;
 mod search;
 mod serve;
 mod shortcut;
@@ -263,7 +264,9 @@ struct Manager {
     scheme: scheme::Scheme,
     bridge: Option<bridge::Bridge>,
     theme_slide: Option<Slide>,
+    /// The item a ripple is playing on, and when it started.
     spotlight: Option<(PathBuf, Instant)>,
+    ripple_timer: Option<Task<()>>,
     autosave: Option<Task<()>>,
     page: Page,
     names: workspace::Names,
@@ -1187,6 +1190,7 @@ impl Manager {
                 .absolute()
                 .size_full(),
             );
+        let mut ripple_on = None;
         // Paint the original card last, above its moving siblings.
         for id in (0..cards.len())
             .filter(|i| Some(*i) != lifted)
@@ -1253,35 +1257,11 @@ impl Manager {
                 continue;
             }
             let selected = self.selected == key;
-            if selected
-                && self.search.is_none()
+            if self.search.is_none()
                 && let Some((path, start)) = &self.spotlight
                 && path == &n.path
             {
-                let t = (start.elapsed().as_secs_f32() / 1.5).min(1.);
-                let wave = if cx.reduce_motion() {
-                    0.
-                } else {
-                    (t * std::f32::consts::TAU).sin().powi(2)
-                };
-                let gap = px(4. + wave * 5.);
-                let alpha = if cx.reduce_motion() {
-                    0.9
-                } else {
-                    (1. - wave * 0.45) * ((1. - t) * 4.).min(1.)
-                };
-                let color = if dark { 0x93c5fd00 } else { 0x2563eb00 };
-                map = map.child(
-                    div()
-                        .absolute()
-                        .left(p.x - gap)
-                        .top(p.y - gap)
-                        .w(px(W * z) + gap * 2.)
-                        .h(px(height(id) * z) + gap * 2.)
-                        .rounded(px(RADIUS * z) + gap)
-                        .border_2()
-                        .border_color(rgba(color | (alpha * 255.) as u32)),
-                );
+                ripple_on = Some((id, p, start.elapsed().as_secs_f32()));
             }
             let col = c.color;
             let open = n.children.is_some();
@@ -1470,6 +1450,17 @@ impl Manager {
                         cx.notify();
                     })),
             );
+        }
+        if let Some((id, at, elapsed)) = ripple_on {
+            map = map.child(ripple::view(
+                at,
+                size(px(W * z), px(height(id) * z)),
+                z,
+                cards[id].color,
+                tints[id],
+                elapsed,
+                cx.reduce_motion(),
+            ));
         }
         map
     }
@@ -1715,10 +1706,24 @@ impl Render for Manager {
         if let Some((_, start)) = &self.spotlight
             && self.search.is_none()
         {
-            if start.elapsed().as_secs_f32() >= 1.5 || self.page != Page::Files {
+            let elapsed = start.elapsed().as_secs_f32();
+            let still = cx.reduce_motion();
+            if ripple::over(elapsed, still) || self.page != Page::Files {
                 self.spotlight = None;
-            } else {
+            } else if !still {
                 w.request_animation_frame();
+            } else if self.ripple_timer.is_none() {
+                // Reduced motion draws no frames of its own: wake once to clear the ring.
+                let left = ripple::STILL_SECONDS - elapsed + 0.05;
+                self.ripple_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs_f32(left))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ripple_timer = None;
+                        cx.notify();
+                    });
+                }));
             }
         }
         if let Some(slide) = &self.slide {
@@ -2258,6 +2263,7 @@ fn main() -> io::Result<()> {
                     bridge: None,
                     theme_slide: None,
                     spotlight: None,
+                    ripple_timer: None,
                     autosave: None,
                     page,
                     names,

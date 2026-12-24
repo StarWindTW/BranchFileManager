@@ -85,10 +85,12 @@ pub fn serve(input: impl BufRead, mut output: impl Write, data: &Path) -> io::Re
     let call = |name: &str, arguments: &Value| bridge::call(data, name, arguments);
     for line in input.lines() {
         let line = line?;
+        // Some Windows hosts put a byte order mark in front of the first message.
+        let line = line.trim_start_matches('\u{feff}');
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
+        let reply = match serde_json::from_str::<Value>(line) {
             Ok(message) => handle(&message, &call),
             Err(_) => Some(error(Value::Null, -32700, "parse error")),
         };
@@ -191,7 +193,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn the_stdio_loop_survives_garbage_and_reports_the_app_missing() {
         let data = tempfile::tempdir().unwrap();
-        let input = "not json\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_app_state\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let input = "\u{feff}not json\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_app_state\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
         let mut out = vec![];
         serve(input.as_bytes(), &mut out, data.path()).unwrap();
         let lines: Vec<Value> = String::from_utf8(out)

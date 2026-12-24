@@ -498,7 +498,9 @@ pub fn parse_time(text: &str) -> Result<SystemTime, String> {
             }
         };
     }
-    Ok(PrimitiveDateTime::new(date, clock).assume_offset(offset).into())
+    Ok(PrimitiveDateTime::new(date, clock)
+        .assume_offset(offset)
+        .into())
 }
 
 /// RFC 3339 in the zone the app shows (UTC+8).
