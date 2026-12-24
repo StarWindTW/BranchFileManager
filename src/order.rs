@@ -127,6 +127,11 @@ pub struct Sorting {
     pub active: Option<Gesture>,
     motions: HashMap<(PathBuf, Option<usize>), Motion>,
 }
+impl Sorting {
+    pub fn motions_idle(&self) -> bool {
+        self.motions.is_empty()
+    }
+}
 pub struct Gesture {
     pub trail: goo::Trail,
     pub source: Vec<usize>,

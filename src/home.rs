@@ -74,6 +74,7 @@ impl Manager {
             self.reset();
             self.split = 0.38;
             if let Some(s) = saved {
+                self.fit = false;
                 self.zoom = s.zoom.clamp(0.5, 2.);
                 let [x, y] = s.offset_for(self.direction);
                 self.zoom_motion = None;
@@ -251,6 +252,7 @@ impl Manager {
                                     this.direction = mode;
                                     this.zoom_motion = None;
                                     this.offset = Point::default();
+                                    this.fit = true;
                                     this.message.clear();
                                     this.schedule_save(cx);
                                 }
@@ -280,6 +282,7 @@ impl Manager {
                         .child("思維導圖排列方向")
                         .child(options),
                 )
+                .child(self.scheme_row(cx))
                 .child(
                     div()
                         .mt_4()

@@ -1,4 +1,4 @@
-use crate::{Direction, Manager, Node, tree::PAGE};
+use crate::{Direction, Manager, Node, scheme::Scheme, tree::PAGE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -310,6 +310,45 @@ pub fn save_direction(direction: Direction) -> io::Result<()> {
     let path = theme_path()?.with_file_name("direction");
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, serde_json::to_vec(&direction)?)
+}
+
+fn scheme_path() -> io::Result<PathBuf> {
+    Ok(theme_path()?.with_file_name("scheme"))
+}
+fn read_scheme(path: &Path) -> Scheme {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn write_scheme(path: &Path, scheme: Scheme) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_vec(&scheme)?)?;
+    fs::rename(temp, path)
+}
+/// The map colour preset, shared by every workspace.
+pub fn scheme() -> Scheme {
+    scheme_path().map_or_else(|_| Scheme::default(), |p| read_scheme(&p))
+}
+pub fn save_scheme(scheme: Scheme) -> io::Result<()> {
+    write_scheme(&scheme_path()?, scheme)
+}
+
+#[test]
+fn scheme_survives_a_restart_and_bad_files_fall_back() {
+    let dir = env::temp_dir().join(format!("branch-scheme-{}-{}", std::process::id(), now()));
+    let path = dir.join("nested").join("scheme");
+    assert_eq!(read_scheme(&path), Scheme::default());
+    for scheme in Scheme::ALL {
+        write_scheme(&path, scheme).unwrap();
+        assert_eq!(read_scheme(&path), scheme);
+    }
+    fs::write(&path, "\"Unknown\"").unwrap();
+    assert_eq!(read_scheme(&path), Scheme::default());
+    fs::write(&path, [0xff, 0x00]).unwrap();
+    assert_eq!(read_scheme(&path), Scheme::default());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn shortcut() -> String {

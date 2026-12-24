@@ -35,6 +35,8 @@ use tree::Node;
 #[cfg(test)]
 use tree::PAGE;
 mod pagination;
+mod radial;
+mod scheme;
 
 const INK: u32 = 0x162642;
 const INSET: f32 = 12.;
@@ -61,6 +63,10 @@ struct Card {
     y: f32,
     color: u32,
     parent: Option<usize>,
+    /// Card height in pixels at 100% zoom: `H` for folders, `SHORT_H` otherwise.
+    height: f32,
+    /// Ray, wedge and ring of the circular arrangement; `None` elsewhere.
+    polar: Option<radial::Polar>,
 }
 
 #[cfg(test)]
@@ -101,6 +107,8 @@ fn layout_preview(
         y: 0.,
         color,
         parent,
+        height,
+        polar: None,
     });
     let mut range = None;
     if let Some(children) = &n.children {
@@ -124,6 +132,8 @@ fn layout_preview(
             y,
             color,
             parent: Some(id),
+            height: SHORT_H,
+            polar: None,
         });
         let (first, _) = range.unwrap_or((y, y));
         range = Some((first, y));
@@ -146,7 +156,6 @@ fn layout_preview(
     y
 }
 
-const TINT: [u32; 5] = [0x72b7ff, 0x52d4ac, 0xffab53, 0xa48aff, 0xff88ac];
 #[derive(Clone, Copy)]
 enum Edit {
     Workspace,
@@ -246,6 +255,7 @@ struct Manager {
     shortcut: String,
     recording: bool,
     direction: Direction,
+    scheme: scheme::Scheme,
     theme_slide: Option<Slide>,
     spotlight: Option<(PathBuf, Instant)>,
     autosave: Option<Task<()>>,
@@ -261,6 +271,9 @@ struct Manager {
     folder_key: Vec<usize>,
     selected: Vec<usize>,
     zoom_motion: Option<ZoomMotion>,
+    /// Zoom out to show the whole circle on the next frame.
+    fit: bool,
+    glide: Glide,
     zoom: f32,
     offset: Point<Pixels>,
     drag: Option<Point<Pixels>>,
@@ -277,6 +290,64 @@ struct Manager {
     serial: usize,
     message: String,
 }
+/// Where every card of the circular arrangement is headed and where it was
+/// last drawn, so a changed layout slides into place instead of jumping.
+#[derive(Default)]
+struct Glide {
+    start: Option<Instant>,
+    from: std::collections::HashMap<(Vec<usize>, Option<usize>), (f32, f32)>,
+    target: std::collections::HashMap<(Vec<usize>, Option<usize>), (f32, f32)>,
+    shown: std::collections::HashMap<(Vec<usize>, Option<usize>), (f32, f32)>,
+}
+const GLIDE_SECONDS: f32 = 0.3;
+impl Glide {
+    /// Moves `cards` to where they should be drawn now. Returns whether the
+    /// animation is still running.
+    fn apply(&mut self, cards: &mut [Card], now: Instant) -> bool {
+        let key = |c: &Card| (c.index.clone(), c.text);
+        let target: std::collections::HashMap<_, _> = cards
+            .iter()
+            .map(|c| (key(c), (c.x * STRIDE, c.y)))
+            .collect();
+        if target != self.target {
+            if !self.shown.is_empty() {
+                // Newcomers grow out of their parent; the rest start where they were drawn.
+                self.from = cards
+                    .iter()
+                    .filter_map(|c| {
+                        let at = self.shown.get(&key(c)).copied().or_else(|| {
+                            let parent = &cards[c.parent?];
+                            self.shown.get(&key(parent)).copied()
+                        })?;
+                        Some((key(c), at))
+                    })
+                    .collect();
+                self.start = Some(now);
+            }
+            self.target = target;
+        }
+        let t = self
+            .start
+            .map_or(1., |s| now.duration_since(s).as_secs_f32() / GLIDE_SECONDS);
+        if t >= 1. {
+            self.start = None;
+        } else {
+            let eased = 1. - (1. - t).powi(3);
+            for c in cards.iter_mut() {
+                if let Some(&(x, y)) = self.from.get(&key(c)) {
+                    c.x = (x + (c.x * STRIDE - x) * eased) / STRIDE;
+                    c.y = y + (c.y - y) * eased;
+                }
+            }
+        }
+        self.shown = cards
+            .iter()
+            .map(|c| (key(c), (c.x * STRIDE, c.y)))
+            .collect();
+        self.start.is_some()
+    }
+}
+
 struct ZoomMotion {
     start: Instant,
     from: f32,
@@ -297,6 +368,16 @@ fn zoom_at(offset: &mut Point<Pixels>, zoom: &mut f32, delta: f32, anchor: Point
     }
     *offset = anchor + (*offset - anchor) * (next / *zoom);
     *zoom = next;
+}
+/// Zoom that shows the whole circular arrangement, never above 100%.
+fn fit_zoom(cards: &[Card], width: Pixels, height: Pixels) -> f32 {
+    let (mut half_w, mut half_h) = (W / 2., H / 2.);
+    for c in cards {
+        half_w = half_w.max((c.x * STRIDE).abs() + W / 2.);
+        half_h = half_h.max(c.y.abs() + c.height / 2.);
+    }
+    let room = (f32::from(width) / 2. - 28., f32::from(height) / 2. - 44.);
+    (room.0 / half_w).min(room.1 / half_h).clamp(0.5, 1.)
 }
 fn map_pivot(depth: f32, center_x: Pixels) -> Pixels {
     px((depth * STRIDE + W) / 2.).min((center_x - px(24.)).max(px(0.)))
@@ -425,6 +506,7 @@ impl Manager {
         self.zoom_motion = None;
         self.offset = point(px(0.), px(0.));
         self.zoom = 1.;
+        self.fit = true;
     }
 
     fn map_width(&self, w: &Window) -> Pixels {
@@ -820,27 +902,44 @@ impl Manager {
                 cx.notify();
             }))
     }
+    /// Chooses the accent of every card from the colour preset, then lets
+    /// colours picked by hand win. Returns the fill tint of every card.
+    fn paint_colors(&self, cards: &mut [Card]) -> Vec<u32> {
+        let depth = self.folder_key.len();
+        let top: Vec<Option<usize>> = cards
+            .iter()
+            .filter(|c| c.parent == Some(0) && c.text.is_none())
+            .map(|c| c.index.get(depth).copied())
+            .collect();
+        let count = top.len().max(1) as f32;
+        let mut tints = Vec::with_capacity(cards.len());
+        for c in cards.iter_mut() {
+            let branch = c.index.get(depth).copied();
+            let turn = match &c.polar {
+                Some(p) => (p.angle + std::f32::consts::FRAC_PI_2) / std::f32::consts::TAU,
+                None => top.iter().position(|&t| t == branch).unwrap_or(0) as f32 / count,
+            };
+            let (accent, tint) = self.scheme.pick(scheme::Spot { branch, turn }, self.dark);
+            c.color = accent;
+            tints.push(tint);
+            if let Some(color) = self.colors.resolve(&self.root.get(&c.index).path, c.text) {
+                c.color = color;
+            }
+        }
+        tints
+    }
     fn map(
         &self,
         w: &Window,
         cx: &Context<Self>,
         geometry: (Vec<Card>, Pixels),
     ) -> impl IntoElement {
-        let reader::Palette {
-            ink,
-            gray,
-            canvas_bg,
-            ..
-        } = reader::palette(self.dark);
+        let reader::Palette { ink, canvas_bg, .. } = reader::palette(self.dark);
         let dark = self.dark;
         let z = self.zoom;
         let center_x = self.map_width(w) / 2.;
         let (mut cards, pivot) = geometry;
-        for c in &mut cards {
-            if let Some(color) = self.colors.resolve(&self.root.get(&c.index).path, c.text) {
-                c.color = color;
-            }
-        }
+        let tints = self.paint_colors(&mut cards);
         let stride = STRIDE;
         let offset = self.offset + point(center_x - pivot * z, map_height(w) / 2. - px(H / 2. * z));
         let pos = |c: &Card| offset + point(px(c.x * stride * z), px(c.y * z));
@@ -860,6 +959,7 @@ impl Manager {
                     c.color,
                     height(c.parent?),
                     height(i),
+                    c.parent == Some(0),
                 ))
             })
             .collect();
@@ -888,6 +988,45 @@ impl Manager {
                 )
             })
             .collect();
+        // Sunburst wedges and ring guides of the circular arrangement.
+        let guides = radial.then(|| {
+            let center = pos(&cards[0]) + point(px(W * z / 2.), px(H * z / 2.));
+            let mut rings: Vec<(f32, f32)> = vec![];
+            let mut wedges = vec![];
+            let mut reach = 0f32;
+            for c in &cards {
+                reach = reach.max((c.x * STRIDE).hypot(c.y) + W / 2.);
+                if c.parent == Some(0)
+                    && c.text.is_none()
+                    && let Some(p) = &c.polar
+                {
+                    let ring = (p.ring.rx, p.ring.ry);
+                    if !rings.contains(&ring) {
+                        rings.push(ring);
+                    }
+                    wedges.push((p.sector.0, p.sector.1, c.color));
+                }
+            }
+            // Dozens of wedges would only add noise.
+            if wedges.len() > 48 {
+                wedges.clear();
+            }
+            Guides {
+                center,
+                rings,
+                wedges,
+                reach: (reach + 36.) * z,
+                z,
+                dark,
+            }
+        });
+        // Many spokes are drawn lighter so they do not bury the labels.
+        let busy = cards.iter().filter(|c| c.parent == Some(0)).count();
+        let spoke_alpha = if radial && busy > 24 {
+            (0x99 as f32 * (24. / busy as f32).sqrt()).max(0x28 as f32) as u32
+        } else {
+            0x99
+        };
         let mut map = div()
             .id("map")
             .on_drag_move::<DragLabel>(cx.listener(|this, e: &DragMoveEvent<DragLabel>, _, cx| {
@@ -991,9 +1130,12 @@ impl Manager {
                                 i += 1;
                             }
                         }
-                        for (a, b, col, ha, hb) in edges {
-                            let (port, end_port, d) = if radial {
-                                // Intersect the ray with the horizontal card boundary.
+                        if let Some(guides) = &guides {
+                            guides.paint(window, origin);
+                        }
+                        for (a, b, col, ha, hb, spoke) in edges {
+                            let (port, end_port, d) = if radial && spoke {
+                                // First ring: straight spokes along the ray from the centre.
                                 let delta = b - a;
                                 if delta.magnitude() < 1. {
                                     continue;
@@ -1004,6 +1146,15 @@ impl Manager {
                                             .max(f32::from(delta.y).abs() / h)
                                 };
                                 (delta * scale(ha), delta * scale(hb), Point::default())
+                            } else if radial {
+                                // Deeper cards hang beside their parent like a tree branch.
+                                let sign = if b.x > a.x { 1. } else { -1. };
+                                let gap = (f32::from((b - a).x).abs() - W * z).max(0.);
+                                (
+                                    point(px(sign * W * z / 2.), px(0.)),
+                                    point(px(sign * W * z / 2.), px(0.)),
+                                    point(px(sign * gap * 0.52), px(0.)),
+                                )
                             } else {
                                 let sign = if b.x > a.x { 1. } else { -1. };
                                 (
@@ -1019,7 +1170,7 @@ impl Manager {
                             path.move_to(start);
                             path.cubic_bezier_to(end, start + d, end - d);
                             if let Ok(path) = path.build() {
-                                let color = (col << 8) | 0x99;
+                                let color = (col << 8) | if spoke { spoke_alpha } else { 0x99 };
                                 scene.curves.push((start - origin, end - origin, d, color));
                                 window.paint_path(path, rgba(color));
                             }
@@ -1071,7 +1222,7 @@ impl Manager {
                         )
                         .child(
                             div()
-                                .text_color(rgb(gray))
+                                .text_color(rgb(scheme::subtle(dark)))
                                 .text_size(px(12. * z))
                                 .child(format!("{:02}", i + 1)),
                         )
@@ -1128,10 +1279,7 @@ impl Manager {
             }
             let col = c.color;
             let open = n.children.is_some();
-            let fill = self
-                .colors
-                .resolve(&n.path, None)
-                .unwrap_or_else(|| key.first().map_or(0x3986ff, |i| TINT[i % TINT.len()]));
+            let fill = self.colors.resolve(&n.path, None).unwrap_or(tints[id]);
             let liquid = shapes.get(&id);
             if let Some(shape) = liquid {
                 map = map.child(shape.layer(
@@ -1145,6 +1293,22 @@ impl Manager {
                 ));
             }
             let p = p + liquid.map_or(Point::default(), |s| s.content_offset() * z);
+            let full = if key.is_empty() {
+                self.workspace_name(&self.root.path)
+            } else {
+                n.name()
+            };
+            // Files share their row with the modified time; keep the extension visible.
+            let shown = if n.folder {
+                full.clone()
+            } else {
+                shorten(&full, 150., 15.)
+            };
+            let tip: SharedString = if n.folder {
+                full.clone().into()
+            } else {
+                format!("{full}\n{}", n.modified).into()
+            };
             let target = key.clone();
             let source = key.clone();
             let toggle = key.clone();
@@ -1166,8 +1330,17 @@ impl Manager {
                     .flex_shrink_0()
                     .rounded(px(RADIUS * z))
                     .border_1()
-                    .when(selected, |d| d.border_2())
+                    .when(selected, |d| {
+                        d.border_2().shadow(vec![BoxShadow {
+                            color: rgba((col << 8) | if dark { 0x80 } else { 0x66 }).into(),
+                            offset: point(px(0.), px(2. * z)),
+                            blur_radius: px(18. * z),
+                            spread_radius: px(1. * z),
+                            inset: false,
+                        }])
+                    })
                     .cursor_pointer()
+                    .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), dark)).into())
                     .when_else(
                         liquid.is_some(),
                         |d| d.border_color(rgba(0)),
@@ -1200,18 +1373,14 @@ impl Manager {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(15. * z))
                                     .text_color(rgb(ink))
-                                    .child(if key.is_empty() {
-                                        self.workspace_name(&self.root.path)
-                                    } else {
-                                        n.name()
-                                    }),
+                                    .child(shown),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_size(px(11. * z))
-                                    .text_color(rgb(gray))
+                                    .text_color(rgb(scheme::subtle(dark)))
                                     .child(if n.folder {
                                         n.children.as_ref().map_or_else(
                                             || "資料夾".to_string(),
@@ -1299,6 +1468,132 @@ impl Manager {
         map
     }
 }
+/// Rough rendered width of `name` in pixels, enough to decide on shortening.
+fn text_width(name: &str, size: f32) -> f32 {
+    name.chars()
+        .map(|c| {
+            size * if c.is_ascii() {
+                if c.is_ascii_uppercase() {
+                    0.68
+                } else if c.is_ascii_digit() {
+                    0.56
+                } else if "-._ ()',".contains(c) {
+                    0.38
+                } else {
+                    0.52
+                }
+            } else {
+                0.98
+            }
+        })
+        .sum()
+}
+/// Keeps both ends of a long file name: the start says what it is and the end
+/// keeps the extension that says what kind it is.
+fn shorten(name: &str, room: f32, size: f32) -> String {
+    if text_width(name, size) <= room {
+        return name.to_owned();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let dot = name.rfind('.').filter(|&i| i > 0 && name.len() - i <= 8);
+    let tail = dot.map_or(0, |i| name[i..].chars().count()) + 3;
+    let tail = tail.min(chars.len() / 2);
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    let budget = room - text_width(&suffix, size) - size;
+    let mut head = String::new();
+    for &c in &chars[..chars.len() - tail] {
+        let next = text_width(&format!("{head}{c}"), size);
+        if next > budget {
+            break;
+        }
+        head.push(c);
+    }
+    format!("{head}…{suffix}")
+}
+/// Full name shown while hovering a label.
+struct Tip(SharedString, bool);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = reader::palette(self.1);
+        div()
+            .max_w(px(560.))
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.surface))
+            .text_color(rgb(p.ink))
+            .text_size(px(13.))
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+/// Decoration behind the circular arrangement: one faint wedge per branch
+/// and a guide for every ring the first level sits on.
+struct Guides {
+    center: Point<Pixels>,
+    rings: Vec<(f32, f32)>,
+    wedges: Vec<(f32, f32, u32)>,
+    reach: f32,
+    z: f32,
+    dark: bool,
+}
+impl Guides {
+    fn paint(&self, window: &mut Window, origin: Point<Pixels>) {
+        let center = origin + self.center;
+        let at = |radius: f32, angle: f32| {
+            center + point(px(radius * angle.cos()), px(radius * angle.sin()))
+        };
+        let inner = 26. * self.z;
+        // Each wedge is painted in a few bands that fade towards the rim.
+        const BANDS: usize = 5;
+        for &(lo, hi, color) in &self.wedges {
+            // A hairline gap keeps neighbouring wedges apart.
+            let (lo, hi) = (lo + 0.004, hi - 0.004);
+            if hi <= lo {
+                continue;
+            }
+            let steps = (((hi - lo) / 0.08).ceil() as usize).max(2);
+            for band in 0..BANDS {
+                let from = inner + (self.reach - inner) * band as f32 / BANDS as f32;
+                let to = inner + (self.reach - inner) * (band + 1) as f32 / BANDS as f32;
+                let mut path = PathBuilder::fill();
+                path.move_to(at(from, lo));
+                for i in 0..=steps {
+                    path.line_to(at(to, lo + (hi - lo) * i as f32 / steps as f32));
+                }
+                for i in (0..=steps).rev() {
+                    path.line_to(at(from, lo + (hi - lo) * i as f32 / steps as f32));
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    let fade = 1. - band as f32 / (BANDS as f32 + 1.);
+                    let base = if self.dark { 0x1a } else { 0x14 } as f32;
+                    window.paint_path(path, rgba((color << 8) | (base * fade) as u32));
+                }
+            }
+        }
+        let ink = if self.dark { 0xa0c1d8 } else { 0x46688b };
+        for &(rx, ry) in &self.rings {
+            let mut path = PathBuilder::stroke(px(1.2 * self.z.max(0.8)));
+            for i in 0..=96 {
+                let t = i as f32 / 96. * std::f32::consts::TAU;
+                let p = center + point(px(rx * self.z * t.cos()), px(ry * self.z * t.sin()));
+                if i == 0 {
+                    path.move_to(p)
+                } else {
+                    path.line_to(p)
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgba((ink << 8) | 0x26));
+            }
+        }
+    }
+}
+
 fn context_groups(n: &Node, siblings: Option<(usize, usize)>) -> Vec<Vec<(&'static str, Action)>> {
     let edit = |e: Edit| (e.label(), Action::Edit(e));
     let mut open = vec![];
@@ -1442,12 +1737,35 @@ impl Render for Manager {
         {
             w.request_animation_frame();
         }
-        let geometry = if self.page == Page::Files {
+        let mut geometry = if self.page == Page::Files {
             Some(self.map_geometry(w, cx))
         } else {
             self.sorting = Default::default();
             None
         };
+        if let Some((cards, _)) = &mut geometry
+            && self.direction == Direction::Around
+            && !cx.reduce_motion()
+            && self.sorting.active.is_none()
+            && self.sorting.motions_idle()
+        {
+            if self.glide.apply(cards, now) {
+                w.request_animation_frame();
+            }
+        } else {
+            self.glide = Default::default();
+        }
+        if self.fit {
+            self.fit = false;
+            if self.direction == Direction::Around
+                && let Some((cards, _)) = &geometry
+            {
+                let target = fit_zoom(cards, self.map_width(w), map_height(w));
+                if (target - self.zoom).abs() > 0.005 {
+                    self.queue_zoom(target - self.zoom, Point::default());
+                }
+            }
+        }
         let n = self.root.get(&self.selected);
         let pages = n
             .children
@@ -1556,10 +1874,24 @@ impl Render for Manager {
                                 .child(btn("−", Action::Zoom(-0.1)))
                                 .child(
                                     div()
+                                        .id("zoom-fit")
                                         .w(px(52.))
                                         .text_center()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("{:.0}%", self.zoom * 100.)),
+                                        .cursor_pointer()
+                                        .child(format!("{:.0}%", self.zoom * 100.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            // Re-centre; the circle also zooms to fit.
+                                            this.offset = Point::default();
+                                            if this.direction == Direction::Around {
+                                                this.fit = true;
+                                            } else {
+                                                let back = 1. - this.zoom;
+                                                this.queue_zoom(back, Point::default());
+                                            }
+                                            this.schedule_save(cx);
+                                            cx.notify();
+                                        })),
                                 )
                                 .child(btn("＋", Action::Zoom(0.1))),
                         )
@@ -1875,6 +2207,7 @@ fn main() -> io::Result<()> {
     let colors = saved.as_ref().map(|s| s.colors.clone()).unwrap_or_default();
     let orders = saved.as_ref().map(|s| s.orders.clone()).unwrap_or_default();
     let dark = workspace::theme().unwrap_or_else(|| saved.as_ref().is_some_and(|s| s.dark));
+    let first_run = saved.is_none();
     let (zoom, [x, y], split) = saved
         .map(|s| {
             (
@@ -1912,6 +2245,7 @@ fn main() -> io::Result<()> {
                     shortcut: workspace::shortcut(),
                     recording: false,
                     direction,
+                    scheme: workspace::scheme(),
                     theme_slide: None,
                     spotlight: None,
                     autosave: None,
@@ -1927,6 +2261,8 @@ fn main() -> io::Result<()> {
                     folder_key: vec![],
                     selected: vec![],
                     zoom_motion: None,
+                    fit: first_run,
+                    glide: Default::default(),
                     zoom,
                     offset: point(px(x), px(y)),
                     drag: None,
@@ -2190,4 +2526,101 @@ fn mixed_rows_keep_visible_gap() {
     let (cards, _) = Direction::Right.arrange(&root, px(600.));
     assert_eq!(cards[1].y, cards[2].y);
     assert_eq!(cards[3].y - cards[1].y, H + ROW_GAP);
+}
+
+#[::core::prelude::v1::test]
+fn long_names_keep_their_extension_and_short_ones_are_untouched() {
+    assert_eq!(shorten("notes.txt", 150., 15.), "notes.txt");
+    for name in [
+        "a-very-long-english-file-name-for-testing-truncation-behaviour.xlsx",
+        "這是一個非常非常長的中文檔案名稱用來測試截斷與可讀性的情況.docx",
+        "no-extension-but-still-a-quite-long-name-for-a-label",
+    ] {
+        let short = shorten(name, 150., 15.);
+        assert!(short.contains('…'), "{short}");
+        assert!(short.chars().count() < name.chars().count());
+        assert!(text_width(&short, 15.) <= 150. + 15., "{short}");
+        let ext = name.rfind('.').filter(|i| name.len() - i <= 8);
+        if let Some(i) = ext {
+            assert!(short.ends_with(&name[i..]), "{short} keeps {}", &name[i..]);
+        }
+        assert!(short.starts_with(name.chars().next().unwrap()));
+    }
+}
+
+#[::core::prelude::v1::test]
+fn fit_zoom_shrinks_only_what_does_not_fit() {
+    let card = |x: f32, y: f32| Card {
+        text: None,
+        index: vec![],
+        x: x / STRIDE,
+        y,
+        color: 0,
+        parent: None,
+        height: H,
+        polar: None,
+    };
+    let (width, height) = (px(1010.), px(715.));
+    assert_eq!(
+        fit_zoom(&[card(0., 0.), card(200., 150.)], width, height),
+        1.
+    );
+    let wide = fit_zoom(
+        &[card(0., 0.), card(-900., 0.), card(900., 40.)],
+        width,
+        height,
+    );
+    assert!(wide < 0.7 && wide >= 0.5, "{wide}");
+    // Never below the smallest zoom the canvas allows.
+    assert_eq!(fit_zoom(&[card(9000., 0.)], width, height), 0.5);
+    let tall = fit_zoom(&[card(0., 0.), card(0., 700.)], width, height);
+    assert!(tall < 0.5 + 0.35 && tall >= 0.5);
+}
+
+#[::core::prelude::v1::test]
+fn glide_moves_cards_between_layouts_and_grows_newcomers_from_their_parent() {
+    use std::time::Duration;
+    let card = |index: Vec<usize>, x: f32, y: f32, parent| Card {
+        text: None,
+        index,
+        x: x / STRIDE,
+        y,
+        color: 0,
+        parent,
+        height: H,
+        polar: None,
+    };
+    let start = Instant::now();
+    let mut glide = Glide::default();
+    let mut first = vec![card(vec![], 0., 0., None), card(vec![0], 400., 0., Some(0))];
+    assert!(!glide.apply(&mut first, start));
+    assert_eq!(first[1].x * STRIDE, 400.);
+    // The child moves and a grandchild appears.
+    let mut next = vec![
+        card(vec![], 0., 0., None),
+        card(vec![0], 400., 200., Some(0)),
+        card(vec![0, 0], 900., 200., Some(1)),
+    ];
+    let later = start + Duration::from_millis(10);
+    assert!(glide.apply(&mut next, later));
+    // Just after the change everything is still near its old place.
+    assert!((next[1].y - 0.).abs() < 40.);
+    assert!(
+        (next[2].x * STRIDE - 400.).abs() < 120.,
+        "grows out of its parent"
+    );
+    let mut mid = vec![
+        card(vec![], 0., 0., None),
+        card(vec![0], 400., 200., Some(0)),
+        card(vec![0, 0], 900., 200., Some(1)),
+    ];
+    assert!(glide.apply(&mut mid, start + Duration::from_millis(150)));
+    assert!(mid[1].y > 40. && mid[1].y < 200.);
+    let mut done = vec![
+        card(vec![], 0., 0., None),
+        card(vec![0], 400., 200., Some(0)),
+        card(vec![0, 0], 900., 200., Some(1)),
+    ];
+    assert!(!glide.apply(&mut done, start + Duration::from_millis(400)));
+    assert_eq!((done[1].y, done[2].x * STRIDE), (200., 900.));
 }
