@@ -278,7 +278,7 @@ impl Manager {
             tiles = tiles.child(
                 div()
                     .id(scheme.name())
-                    .w(px(158.))
+                    .w(px(140.))
                     .p_2()
                     .rounded(px(14.))
                     .border_2()

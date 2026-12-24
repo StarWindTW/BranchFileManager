@@ -1032,7 +1032,7 @@ impl Manager {
         // Many spokes are drawn lighter so they do not bury the labels.
         let busy = cards.iter().filter(|c| c.parent == Some(0)).count();
         let spoke_alpha = if radial && busy > 24 {
-            (0x99 as f32 * (24. / busy as f32).sqrt()).max(0x28 as f32) as u32
+            (0x99 as f32 * (24. / busy as f32).powf(0.75)).max(0x14 as f32) as u32
         } else {
             0x99
         };
