@@ -928,6 +928,54 @@ mod tests {
         assert!(scan(&dir, "", false, &stop).hits.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Timing probe: `cargo test --release perf_ -- --ignored --nocapture`.
+    #[::core::prelude::v1::test]
+    #[ignore = "timing probe"]
+    fn perf_search_on_a_big_tree() {
+        let dir = std::env::temp_dir().join(format!("branch-perf-{}", std::process::id()));
+        let mut files = 0;
+        for d in 0..200 {
+            let folder = dir
+                .join(format!("group-{d:03}"))
+                .join(format!("inner-{}", d % 7));
+            fs::create_dir_all(&folder).unwrap();
+            for f in 0..200 {
+                fs::write(folder.join(format!("document-{d}-{f}.txt")), "x").unwrap();
+                files += 1;
+            }
+        }
+        fs::write(dir.join("group-150").join("needle-report.xlsx"), "x").unwrap();
+        let stop = AtomicBool::new(false);
+        for (what, query) in [
+            ("rare name", "needle"),
+            ("common name", "document-1"),
+            ("no match", "zzzz"),
+        ] {
+            let t = std::time::Instant::now();
+            let found = scan(&dir, query, false, &stop).hits.len();
+            println!(
+                "app search, {files} files, {what}: {found} hits in {:.0} ms",
+                t.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        for (what, query) in [
+            ("rare name", "needle"),
+            ("common name", "document-1"),
+            ("no match", "zzzz"),
+        ] {
+            let mut q = crate::finder::Query::new(dir.clone());
+            q.text = query.into();
+            let t = std::time::Instant::now();
+            let found = crate::finder::search(&dir, &q, &stop);
+            println!(
+                "mcp search, {files} files, {what}: {} total in {:.0} ms",
+                found.total,
+                t.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[::core::prelude::v1::test]

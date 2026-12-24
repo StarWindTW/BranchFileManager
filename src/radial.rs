@@ -145,7 +145,7 @@ pub struct Polar {
     pub sector: (f32, f32),
     pub ring: Ring,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Layout {
     pub places: Vec<Place>,
     pub rings: Vec<Ring>,
@@ -172,7 +172,7 @@ fn advance(ring: &Ring, phi: f32, this: f32, next: f32, gap: f32) -> Option<f32>
         d += SCAN;
     }
     let (mut lo, mut hi) = (last, (last + SCAN).min(PI));
-    for _ in 0..14 {
+    for _ in 0..10 {
         let mid = (lo + hi) / 2.;
         if near(mid) { lo = mid } else { hi = mid }
     }
@@ -208,7 +208,7 @@ fn pack(ring: &Ring, start: f32, heights: &[f32], weights: &[f32]) -> Option<Vec
         return None;
     }
     let (mut lo, mut hi) = (CLEARANCE, 1200f32);
-    for _ in 0..22 {
+    for _ in 0..16 {
         let mid = (lo + hi) / 2.;
         match walk(mid) {
             Some((_, over)) if over <= 0. => lo = mid,
@@ -270,7 +270,36 @@ fn hang(
 
 /// Turn `parent` links and card heights into positions. Parents must precede
 /// their children, which the preorder in `layout_preview` guarantees.
+/// Layouts worth keeping: the map asks for the same one every frame while the
+/// user pans or zooms, and solving it takes milliseconds.
+const REMEMBERED: usize = 4;
+type Memory = Vec<(Vec<Option<usize>>, Vec<f32>, Layout)>;
+thread_local! {
+    static MEMORY: std::cell::RefCell<Memory> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `solve`, remembering the last few answers (it only depends on its inputs).
 pub fn place(parents: &[Option<usize>], heights: &[f32]) -> Layout {
+    MEMORY.with(|memory| {
+        let mut memory = memory.borrow_mut();
+        if let Some(at) = memory
+            .iter()
+            .position(|(p, h, _)| p == parents && h == heights)
+        {
+            // Most recent first.
+            let hit = memory.remove(at);
+            let layout = hit.2.clone();
+            memory.insert(0, hit);
+            return layout;
+        }
+        let layout = solve(parents, heights);
+        memory.insert(0, (parents.to_vec(), heights.to_vec(), layout.clone()));
+        memory.truncate(REMEMBERED);
+        layout
+    })
+}
+
+fn solve(parents: &[Option<usize>], heights: &[f32]) -> Layout {
     let n = parents.len();
     let root = Place {
         rect: Rect {
@@ -631,14 +660,38 @@ mod tests {
             .map(|p| p.rect.x.abs().max(p.rect.y.abs()))
             .fold(0., f32::max);
         assert!(extent < 5000., "{extent}");
-        // Same input, same picture.
-        let again = place(&parents, &heights);
+        // Same input, same picture, whether remembered or solved again.
+        for again in [place(&parents, &heights), solve(&parents, &heights)] {
+            assert!(
+                layout
+                    .places
+                    .iter()
+                    .zip(&again.places)
+                    .all(|(a, b)| a.rect == b.rect)
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn remembered_layouts_follow_their_inputs() {
+        let (parents, heights) = flat(7);
+        let first = place(&parents, &heights);
+        let (more, taller) = flat(8);
+        let other = place(&more, &taller);
+        assert_eq!(first.places.len(), 8);
+        assert_eq!(other.places.len(), 9);
+        let mut changed = heights.clone();
+        changed[3] = 80.;
+        let third = place(&parents, &changed);
         assert!(
-            layout
-                .places
-                .iter()
-                .zip(&again.places)
-                .all(|(a, b)| a.rect == b.rect)
+            third.places[3].rect.hh > first.places[3].rect.hh,
+            "a different height must not reuse the old answer"
         );
+        // Asking again in any order still answers each input correctly.
+        assert_eq!(
+            place(&parents, &heights).places[3].rect,
+            first.places[3].rect
+        );
+        assert_eq!(place(&more, &taller).places[8].rect, other.places[8].rect);
     }
 }

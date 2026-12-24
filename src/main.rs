@@ -2641,3 +2641,61 @@ fn glide_moves_cards_between_layouts_and_grows_newcomers_from_their_parent() {
     assert!(!glide.apply(&mut done, start + Duration::from_millis(400)));
     assert_eq!((done[1].y, done[2].x * STRIDE), (200., 900.));
 }
+
+/// Timing probes for the circular arrangement. Run with
+/// `cargo test --release perf_ -- --ignored --nocapture`.
+#[cfg(test)]
+fn wide_tree(top: usize, expanded: usize) -> Node {
+    let leaf = |name: String| Node {
+        notes: vec![],
+        path: name.into(),
+        folder: false,
+        length: 0,
+        modified: String::new(),
+        page_size: usize::MAX,
+        page: 0,
+        children: None,
+    };
+    let children = (0..top)
+        .map(|i| {
+            let mut n = leaf(format!("item-{i}"));
+            if i < expanded {
+                n.folder = true;
+                n.children = Some((0..3).map(|j| leaf(format!("item-{i}/f{j}"))).collect());
+            }
+            n
+        })
+        .collect();
+    Node {
+        children: Some(children),
+        folder: true,
+        ..leaf("/".into())
+    }
+}
+#[::core::prelude::v1::test]
+#[ignore = "timing probe"]
+fn perf_circular_layout() {
+    for (top, open) in [(12, 0), (40, 4), (400, 40), (1500, 0)] {
+        let root = wide_tree(top, open);
+        let t = Instant::now();
+        Direction::Around.arrange(&root, px(500.));
+        let cold = t.elapsed().as_secs_f64() * 1000.;
+        let t = Instant::now();
+        let runs = 20;
+        let mut count = 0;
+        for _ in 0..runs {
+            count = Direction::Around.arrange(&root, px(500.)).0.len();
+        }
+        let each = t.elapsed().as_secs_f64() * 1000. / runs as f64;
+        let (mut cards, _) = Direction::Around.arrange(&root, px(500.));
+        let mut glide = Glide::default();
+        let t = Instant::now();
+        for _ in 0..runs {
+            glide.apply(&mut cards, Instant::now());
+        }
+        let glide_ms = t.elapsed().as_secs_f64() * 1000. / runs as f64;
+        println!(
+            "circular layout: {top} top-level ({count} cards): {cold:.2} ms first time, {each:.2} ms when unchanged, {glide_ms:.2} ms glide bookkeeping"
+        );
+    }
+}
