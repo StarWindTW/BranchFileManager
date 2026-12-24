@@ -1,4 +1,4 @@
-use super::{Action, Manager, Node, STRIDE, W, icons, reader, tree};
+use super::{Action, Manager, Node, Page, STRIDE, W, icons, reader, tree};
 use gpui_kit::{
     base::{
         Input,
@@ -440,46 +440,61 @@ impl Manager {
         }
     }
     fn jump(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) {
-        let Some(s) = &mut self.search else { return };
+        let Some(s) = &self.search else { return };
         if s.closing.is_some() {
             return;
         }
-        let Some(hit) = s
+        let Some(path) = s
             .visible
             .get(i)
             .and_then(|&index| s.results.hits.get(index))
+            .map(|hit| hit.path.clone())
         else {
             return;
         };
+        if let Err(e) = self.show_path(&path, w, cx)
+            && let Some(s) = &mut self.search
+        {
+            s.error = e.to_string();
+        }
+        cx.notify();
+    }
+    /// Opens the branches down to `path`, selects it and brings it to the
+    /// middle of the map. Used by search results and by the MCP bridge.
+    pub(super) fn show_path(
+        &mut self,
+        path: &Path,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> io::Result<()> {
         self.folder_key.clear();
         self.selected.clear();
-        match reveal(&mut self.root, &hit.path, &self.orders) {
-            Err(e) => s.error = e.to_string(),
-            Ok(key) => {
-                self.selected = key;
-                self.spotlight = Some((
-                    self.root.get(&self.selected).path.clone(),
-                    std::time::Instant::now(),
-                ));
-                self.close_search();
-                self.preview = None;
-                self.reveal = 0.;
-                self.slide = None;
-                let (cards, pivot) = self.direction.arrange(&self.root, self.map_width(w) / 2.);
-                if let Some(c) = cards
-                    .iter()
-                    .find(|c| c.index == self.selected && c.text.is_none())
-                {
-                    self.zoom_motion = None;
-                    self.offset = point(
-                        (pivot - px(c.x * STRIDE + W / 2.)) * self.zoom,
-                        px(-c.y * self.zoom),
-                    );
-                }
-            }
+        let key = reveal(&mut self.root, path, &self.orders)?;
+        self.selected = key;
+        self.spotlight = Some((
+            self.root.get(&self.selected).path.clone(),
+            std::time::Instant::now(),
+        ));
+        if self.page != Page::Files {
+            self.page = Page::Files;
+        }
+        self.close_search();
+        self.preview = None;
+        self.reveal = 0.;
+        self.slide = None;
+        let (cards, pivot) = self.direction.arrange(&self.root, self.map_width(w) / 2.);
+        if let Some(c) = cards
+            .iter()
+            .find(|c| c.index == self.selected && c.text.is_none())
+        {
+            self.zoom_motion = None;
+            self.offset = point(
+                (pivot - px(c.x * STRIDE + W / 2.)) * self.zoom,
+                px(-c.y * self.zoom),
+            );
         }
         self.schedule_save(cx);
-        cx.notify();
+        Ok(())
     }
 
     pub fn search_dialog(&self, s: &Search, w: &mut Window, cx: &Context<Self>) -> AnyElement {

@@ -1,8 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod agents;
+mod bridge;
 mod colors;
 mod dialog;
 mod direction;
+mod finder;
+mod mcp;
 use direction::Direction;
 mod glass;
 mod goo;
@@ -20,7 +23,9 @@ mod pages;
 mod preview;
 mod reader;
 mod search;
+mod serve;
 mod shortcut;
+mod tools;
 mod tree;
 #[cfg(windows)]
 mod win;
@@ -256,6 +261,7 @@ struct Manager {
     recording: bool,
     direction: Direction,
     scheme: scheme::Scheme,
+    bridge: Option<bridge::Bridge>,
     theme_slide: Option<Slide>,
     spotlight: Option<(PathBuf, Instant)>,
     autosave: Option<Task<()>>,
@@ -2187,6 +2193,9 @@ impl Render for Manager {
     }
 }
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
+        std::process::exit(mcp::run());
+    }
     let mut names = workspace::Names::new();
     let mut history = workspace::history(&mut names);
     let mut root = if let Some(path) = std::env::args_os().nth(1) {
@@ -2246,6 +2255,7 @@ fn main() -> io::Result<()> {
                     recording: false,
                     direction,
                     scheme: workspace::scheme(),
+                    bridge: None,
                     theme_slide: None,
                     spotlight: None,
                     autosave: None,
@@ -2285,6 +2295,7 @@ fn main() -> io::Result<()> {
                 })
                 .detach();
                 manager.update(cx, |this, cx| {
+                    this.listen(w, cx);
                     cx.subscribe(
                         &this.input,
                         |this, _, event: &base::input::InputEvent, cx| {
@@ -2570,11 +2581,11 @@ fn fit_zoom_shrinks_only_what_does_not_fit() {
         width,
         height,
     );
-    assert!(wide < 0.7 && wide >= 0.5, "{wide}");
+    assert!((0.5..0.7).contains(&wide), "{wide}");
     // Never below the smallest zoom the canvas allows.
     assert_eq!(fit_zoom(&[card(9000., 0.)], width, height), 0.5);
     let tall = fit_zoom(&[card(0., 0.), card(0., 700.)], width, height);
-    assert!(tall < 0.5 + 0.35 && tall >= 0.5);
+    assert!((0.5..0.85).contains(&tall));
 }
 
 #[::core::prelude::v1::test]

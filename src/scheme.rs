@@ -94,6 +94,17 @@ impl Scheme {
         Self::Forest,
         Self::Sakura,
     ];
+    /// Stable English name, for tools that talk to the app.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Rainbow => "rainbow",
+            Self::Classic => "classic",
+            Self::Ocean => "ocean",
+            Self::Sunset => "sunset",
+            Self::Forest => "forest",
+            Self::Sakura => "sakura",
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Rainbow => "彩虹",

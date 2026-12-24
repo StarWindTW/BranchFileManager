@@ -33,19 +33,22 @@ pub struct Workspace {
     expanded: BTreeMap<PathBuf, usize>,
 }
 
-fn location(root: &Path) -> io::Result<PathBuf> {
+/// Where Branchfile keeps its settings and workspaces.
+pub fn state_dir() -> io::Result<PathBuf> {
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")));
-    let mut key = DefaultHasher::new();
-    root.hash(&mut key);
     Ok(base
         .ok_or_else(|| io::Error::other("找不到使用者設定目錄"))?
-        .join("Branchfile")
-        .join(format!("{:016x}.json", key.finish())))
+        .join("Branchfile"))
+}
+fn location(root: &Path) -> io::Result<PathBuf> {
+    let mut key = DefaultHasher::new();
+    root.hash(&mut key);
+    Ok(state_dir()?.join(format!("{:016x}.json", key.finish())))
 }
 impl Workspace {
     pub fn offset_for(&self, direction: Direction) -> [f32; 2] {
@@ -125,6 +128,9 @@ impl Workspace {
 impl Manager {
     pub fn unload_workspace(&mut self) {
         self.autosave = None;
+        if let Some(bridge) = self.bridge.take() {
+            bridge.close();
+        }
         if self.root.path.as_os_str().is_empty() {
             return;
         }
