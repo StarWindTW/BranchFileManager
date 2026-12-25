@@ -1,0 +1,2 @@
+// Resource 1 is the one the window and taskbar load; Explorer shows it too.
+1 ICON "branchfile.ico"

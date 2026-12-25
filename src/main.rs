@@ -2252,6 +2252,12 @@ impl Render for Manager {
         with_editor(view)
     }
 }
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/icon/branchfile.png");
+    Some(std::sync::Arc::new(
+        image::load_from_memory(png).ok()?.into_rgba8(),
+    ))
+}
 fn main() -> io::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
         std::process::exit(mcp::run());
@@ -2308,6 +2314,8 @@ fn main() -> io::Result<()> {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // X11 takes the icon from the window; Windows from the executable.
+                icon: (!cfg!(windows)).then(window_icon).flatten(),
                 ..Default::default()
             },
             cx,

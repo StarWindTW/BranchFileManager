@@ -755,6 +755,7 @@ version = "0.3.0"
 dependencies = [
  "calamine",
  "docxide-pdf",
+ "embed-resource",
  "encoding_rs",
  "gpui-kit",
  "image",

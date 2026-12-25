@@ -113,6 +113,20 @@ pub fn item(path: &Path, folder: bool, dark: bool) -> (&'static [u8], u32) {
     (data, if dark { night } else { light })
 }
 #[test]
+fn app_icon_has_every_size() {
+    let ico = include_bytes!("../assets/icon/branchfile.ico");
+    let count = usize::from(ico[4]);
+    let sizes: Vec<u32> = (0..count)
+        .map(|i| match ico[6 + 16 * i] {
+            0 => 256,
+            s => s.into(),
+        })
+        .collect();
+    assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 128, 256]);
+    assert!(crate::window_icon().is_some_and(|i| i.dimensions() == (256, 256)));
+}
+
+#[test]
 fn icons_follow_extensions() {
     for dark in [false, true] {
         let file = |name: &str| item(Path::new(name), false, dark);

@@ -1,5 +1,7 @@
 # Branchfile
 
+<img src="assets/icon/branchfile.svg" width="96" alt="Branchfile 圖示">
+
 以 Rust 和 GPUI Kit 製作的繁體中文檔案導圖，支援 Windows x64 和 Linux X11。
 
 ## 工作區首頁
