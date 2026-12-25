@@ -38,6 +38,11 @@ const UI_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Ask {
     State,
     Reveal(PathBuf),
+    /// An agent asked for a tool; the window shows who asked last.
+    Seen {
+        tool: String,
+        client: Option<String>,
+    },
 }
 pub enum Answer {
     State(State),
@@ -175,16 +180,18 @@ impl Bridge {
         }
         fs::rename(temp, self.dir.join(FILE))
     }
+    /// Whether agents are still sent here: a newer window takes over the file.
+    pub fn current(&self) -> bool {
+        fs::read_to_string(self.dir.join(FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v["token"] == self.token.as_str())
+    }
     /// Removes the discovery file (only if it is still ours) and stops listening.
     pub fn close(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        let path = self.dir.join(FILE);
-        let ours = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| v["token"] == self.token.as_str());
-        if ours {
-            let _ = fs::remove_file(path);
+        if self.current() {
+            let _ = fs::remove_file(self.dir.join(FILE));
         }
         // Wake the accept loop so the thread ends.
         let _ = TcpStream::connect_timeout(
@@ -204,7 +211,7 @@ fn respond(mut stream: &TcpStream, result: &Result<Out, String>) -> io::Result<(
 }
 
 /// Reads one request line, checks the token and runs the tool.
-fn serve(stream: &TcpStream, token: &str, host: &dyn Host) -> io::Result<()> {
+fn serve(stream: &TcpStream, token: &str, host: &Channel) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut line = String::new();
     BufReader::new(stream.take(MAX_LINE)).read_line(&mut line)?;
@@ -215,6 +222,14 @@ fn serve(stream: &TcpStream, token: &str, host: &dyn Host) -> io::Result<()> {
             return Err(WRONG_TOKEN.to_owned());
         }
         let name = request["tool"].as_str().ok_or("missing tool name")?;
+        // The app's own checks that a window is there are not agent requests.
+        if request["probe"] != true && [tools::SEARCH, tools::REVEAL, tools::STATE].contains(&name)
+        {
+            let _ = host.ask(Ask::Seen {
+                tool: name.to_owned(),
+                client: request["client"].as_str().map(str::to_owned),
+            });
+        }
         let cancel = AtomicBool::new(false);
         tools::run(host, name, &request["arguments"], &cancel)
     })();
@@ -227,7 +242,13 @@ fn serve(stream: &TcpStream, token: &str, host: &dyn Host) -> io::Result<()> {
 pub fn probe(dir: &Path) -> Option<Result<Option<String>, String>> {
     // Longer than the app's own wait for its window, so a busy app still counts.
     let wait = UI_TIMEOUT + Duration::from_secs(2);
-    match ask(dir, tools::STATE, &json!({}), wait) {
+    match ask(
+        dir,
+        tools::STATE,
+        &json!({}),
+        wait,
+        json!({ "probe": true }),
+    ) {
         Ok(out) => Some(Ok(out.data["workspace"].as_str().map(str::to_owned))),
         Err(e)
             if [NOT_RUNNING, STALE, WRONG_TOKEN].contains(&e.as_str())
@@ -241,11 +262,24 @@ pub fn probe(dir: &Path) -> Option<Result<Option<String>, String>> {
 }
 
 /// Asks the running app (found through the discovery file in `dir`) to run a tool.
-pub fn call(dir: &Path, tool: &str, arguments: &Value) -> Result<Out, String> {
-    ask(dir, tool, arguments, Duration::from_secs(60))
+/// `client` is the name the MCP client gave itself, if any.
+pub fn call(
+    dir: &Path,
+    tool: &str,
+    arguments: &Value,
+    client: Option<&str>,
+) -> Result<Out, String> {
+    let extra = json!({ "client": client });
+    ask(dir, tool, arguments, Duration::from_secs(60), extra)
 }
 
-fn ask(dir: &Path, tool: &str, arguments: &Value, wait: Duration) -> Result<Out, String> {
+fn ask(
+    dir: &Path,
+    tool: &str,
+    arguments: &Value,
+    wait: Duration,
+    extra: Value,
+) -> Result<Out, String> {
     let text = fs::read_to_string(dir.join(FILE)).map_err(|_| NOT_RUNNING.to_owned())?;
     let found: Value = serde_json::from_str(&text).map_err(|_| NOT_RUNNING.to_owned())?;
     let (Some(port), Some(token)) = (found["port"].as_u64(), found["token"].as_str()) else {
@@ -256,7 +290,11 @@ fn ask(dir: &Path, tool: &str, arguments: &Value, wait: Duration) -> Result<Out,
         TcpStream::connect_timeout(&address, CONNECT).map_err(|_| NOT_RUNNING.to_owned())?;
     stream.set_read_timeout(Some(wait)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-    let request = json!({ "token": token, "tool": tool, "arguments": arguments });
+    let mut request = json!({ "token": token, "tool": tool, "arguments": arguments });
+    // A window from before these fields existed ignores them.
+    if let (Some(request), Value::Object(extra)) = (request.as_object_mut(), extra) {
+        request.extend(extra);
+    }
     (&stream)
         .write_all(format!("{request}\n").as_bytes())
         .map_err(|e| format!("could not reach Branchfile: {e}"))?;
@@ -284,7 +322,13 @@ mod tests {
     use crate::tools::{REVEAL, SEARCH, STATE};
 
     /// A stand-in for the window: answers every question from `root`.
-    fn window(rx: mpsc::Receiver<Job>, root: PathBuf, shown: Arc<std::sync::Mutex<Vec<PathBuf>>>) {
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+    fn window(
+        rx: mpsc::Receiver<Job>,
+        root: PathBuf,
+        shown: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        seen: Seen,
+    ) {
         thread::spawn(move || {
             for job in rx {
                 let answer = match job.ask {
@@ -300,6 +344,10 @@ mod tests {
                         shown.lock().unwrap().push(p);
                         Ok(Answer::Done)
                     }
+                    Ask::Seen { tool, client } => {
+                        seen.lock().unwrap().push((tool, client));
+                        Ok(Answer::Done)
+                    }
                 };
                 let _ = job.reply.send(answer);
             }
@@ -313,25 +361,40 @@ mod tests {
         fs::write(files.path().join("plan-2026.md"), "x").unwrap();
         let (bridge, rx) = Bridge::start(data.path()).unwrap();
         let shown = Arc::default();
-        window(rx, files.path().to_path_buf(), Arc::clone(&shown));
-        let out = call(data.path(), SEARCH, &json!({"query": "plan"})).unwrap();
+        let seen = Seen::default();
+        window(
+            rx,
+            files.path().to_path_buf(),
+            Arc::clone(&shown),
+            Arc::clone(&seen),
+        );
+        // The app's own check is not an agent request.
+        assert!(probe(data.path()).is_some());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(bridge.current());
+        let query = json!({"query": "plan"});
+        let out = call(data.path(), SEARCH, &query, Some("claude-code")).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [(SEARCH.to_owned(), Some("claude-code".to_owned()))]
+        );
         assert_eq!(out.data["returned"], 1);
         assert_eq!(
             shown.lock().unwrap().as_slice(),
             [files.path().join("plan-2026.md")]
         );
-        let out = call(data.path(), STATE, &json!({})).unwrap();
+        let out = call(data.path(), STATE, &json!({}), None).unwrap();
         assert_eq!(
             out.data["workspace"],
             files.path().to_string_lossy().as_ref()
         );
-        let e = call(data.path(), REVEAL, &json!({"path": "../escape"})).unwrap_err();
+        let e = call(data.path(), REVEAL, &json!({"path": "../escape"}), None).unwrap_err();
         assert!(e.contains("outside"), "{e}");
-        assert!(call(data.path(), "delete_file", &json!({})).is_err());
+        assert!(call(data.path(), "delete_file", &json!({}), None).is_err());
         bridge.close();
         assert!(!data.path().join(FILE).exists());
         assert_eq!(
-            call(data.path(), STATE, &json!({})).unwrap_err(),
+            call(data.path(), STATE, &json!({}), None).unwrap_err(),
             NOT_RUNNING
         );
     }
@@ -340,7 +403,12 @@ mod tests {
     fn the_port_is_loopback_only_and_wrong_tokens_are_refused() {
         let data = tempfile::tempdir().unwrap();
         let (bridge, rx) = Bridge::start(data.path()).unwrap();
-        window(rx, data.path().to_path_buf(), Arc::default());
+        window(
+            rx,
+            data.path().to_path_buf(),
+            Arc::default(),
+            Seen::default(),
+        );
         let found: Value =
             serde_json::from_str(&fs::read_to_string(data.path().join(FILE)).unwrap()).unwrap();
         assert_eq!(found["port"], bridge.port);
@@ -374,7 +442,7 @@ mod tests {
     fn a_stale_or_missing_file_means_not_running() {
         let data = tempfile::tempdir().unwrap();
         assert_eq!(
-            call(data.path(), STATE, &json!({})).unwrap_err(),
+            call(data.path(), STATE, &json!({}), None).unwrap_err(),
             NOT_RUNNING
         );
         // A port nobody listens on any more.
@@ -389,12 +457,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            call(data.path(), STATE, &json!({})).unwrap_err(),
+            call(data.path(), STATE, &json!({}), None).unwrap_err(),
             NOT_RUNNING
         );
         fs::write(data.path().join(FILE), "garbage").unwrap();
         assert_eq!(
-            call(data.path(), STATE, &json!({})).unwrap_err(),
+            call(data.path(), STATE, &json!({}), None).unwrap_err(),
             NOT_RUNNING
         );
     }

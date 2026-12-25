@@ -10,6 +10,7 @@ mod mcp;
 use direction::Direction;
 mod glass;
 mod goo;
+mod guide;
 mod home;
 mod launch;
 mod order;
@@ -270,6 +271,11 @@ struct Manager {
     scheme: scheme::Scheme,
     thumbs: thumbs::Cache,
     bridge: Option<bridge::Bridge>,
+    last_request: Option<guide::LastRequest>,
+    /// The copy button that was just used, until its label goes back.
+    copied: Option<(&'static str, Task<()>)>,
+    /// The new user's card on the home page is still shown.
+    guide: bool,
     theme_slide: Option<Slide>,
     /// The item a ripple is playing on, and when it started.
     spotlight: Option<(PathBuf, Instant)>,
@@ -326,6 +332,9 @@ impl Manager {
             scheme: Default::default(),
             thumbs: thumbs::Cache::new(false),
             bridge: None,
+            last_request: None,
+            copied: None,
+            guide: true,
             theme_slide: None,
             spotlight: None,
             ripple_timer: None,
@@ -2416,6 +2425,7 @@ fn main() -> io::Result<()> {
                     direction,
                     scheme: workspace::scheme(),
                     thumbs: thumbs::Cache::new(workspace::thumbnails()),
+                    guide: !workspace::guide_dismissed(),
                     page,
                     names,
                     history,

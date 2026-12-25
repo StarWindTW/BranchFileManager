@@ -332,6 +332,16 @@ pub fn save_thumbnails(on: bool) -> io::Result<()> {
     fs::write(path, on.to_string())
 }
 
+/// Whether the new user's card on the home page has been closed.
+pub fn guide_dismissed() -> bool {
+    theme_path().is_ok_and(|p| p.with_file_name("guide-dismissed").exists())
+}
+pub fn dismiss_guide() -> io::Result<()> {
+    let path = theme_path()?.with_file_name("guide-dismissed");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, "true")
+}
+
 fn scheme_path() -> io::Result<PathBuf> {
     Ok(theme_path()?.with_file_name("scheme"))
 }

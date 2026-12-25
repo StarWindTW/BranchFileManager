@@ -8,6 +8,8 @@
 
 直接啟動會進入首頁。按「建立工作區」，輸入名稱後按「選擇資料夾」，再選取要管理的現有資料夾。名稱不會改動磁碟上的資料夾名稱。每個資料夾對應一個工作區，舊工作區未命名時沿用資料夾名稱。首頁列出最近開啟的三個工作區和依名稱排序的所有工作區。點選工作區會先儲存目前畫布，再還原所選工作區。
 
+首頁上方有「開始使用」三步驟卡片（建立工作區、連接 AI Agent、直接對 Agent 說要找什麼），按「知道了，不再顯示」後就不再出現。
+
 左側「檔案」可返回目前的導圖。正常關閉程式時會立即儲存並卸載工作區。下次直接啟動時，按「檔案」會提示從首頁選擇或建立工作區，不會自動載入最近的資料夾。左下角「設定」可切換並記住深淺色偏好。
 
 在「設定」的「思維導圖排列方向」選擇向左、向右（預設）或向四周。向四周模式以根目錄為圓心：第一層項目沿一圈圓周排列，彼此留有相同的空隙，不會重疊；項目很多時自動分成多圈。展開資料夾後，下一層會整齊地排成一欄，貼在父項目外側，並讓出空間，不會壓到鄰近的分支。圓周後方有淡淡的放射色帶與圓環作為參考。檔名過長時以中間省略號縮短並保留副檔名，滑鼠停留會顯示完整名稱。切換方向或展開分支時，標籤會滑到新位置（系統開啟減少動態效果時直接就位）。第一次開啟時會自動縮放到看見整個圓，點畫布右上角的縮放比例可隨時重新置中。選擇會套用到所有工作區。圓形排列的結果會暫存，平移、縮放時不重新計算，只有展開、收合、翻頁或調整順序才會重算，因此 400 個項目也能順暢平移；程式閒置時不會持續重繪。
@@ -85,15 +87,23 @@ cargo run --locked -- "$HOME"
 
 介面使用 Google [Material Icons Round](https://github.com/google/material-design-icons)，來源為 @material-design-icons/svg 0.14.15，依 Apache License 2.0 授權。圖示已內嵌，可離線使用。
 
-## Agents 整理助手
+## 檔案整理助手
 
-從首頁開啟工作區，點左側星光圖示。先核對工作區名稱與位置，再選「依檔案類型」或「依修改月份」。本機規則只使用檔名和中繼資料，不上傳內容。類型分類涵蓋文件、圖片、影音、程式碼與壓縮檔。月份採 UTC+8，資料夾名稱例如 2026-12。
+Agents 頁下半部的「檔案整理助手」是 Branchfile 內建的本機小工具，和 AI Agent 無關。從首頁開啟工作區，點左側星光圖示，往下捲到這一區。先核對工作區名稱與位置，再選「依檔案類型」或「依修改月份」。本機規則只使用檔名和中繼資料，不上傳內容。類型分類涵蓋文件、圖片、影音、程式碼與壓縮檔。月份採 UTC+8，資料夾名稱例如 2026-12。
 
 預覽涵蓋根目錄所有分頁，保留子資料夾內原有的檔案。點擊清單可取消勾選。確認後會實際建立所需資料夾並逐筆搬移，外部捷徑或專案內的相對路徑可能需要更新。離開頁面會取消未執行的計畫。
 
 只支援可驗證身分的本機工作區。跳過點號開頭的檔案、連結、多重硬連結、同名衝突和無法驗證的項目。Windows 排除重解析點及 UNC 路徑，Linux 需要 openat2。整理期間請避免同時移動工作區或分類資料夾。
 
 ## MCP：讓 AI 助理幫你找檔案
+
+最簡單的方式：點左側星光圖示開啟 Agents 頁，在「連接 AI Agent」按「複製提示詞給 Agent」，貼給你用的 AI Agent，讓它自己完成設定。提示詞已填好這個 `Branchfile.exe` 的實際路徑，並要求 Agent 先備份設定檔、只新增 `branchfile` 這一項，完成後用 `get_app_state` 確認。同一頁也有：
+
+- 這個視窗是否能接收請求，以及程式啟動後最近一次 Agent 請求的時間、工具和用戶端名稱（只存在記憶體）。
+- 可直接複製的例句。
+- Claude Code、Codex、Gemini CLI、OMP、OpenCode 與通用 `mcpServers` JSON 的個別設定。
+
+不需要手動啟動任何伺服器：Agent 會自己執行 `Branchfile.exe --mcp`。
 
 `Branchfile.exe --mcp` 是一個 [Model Context Protocol](https://modelcontextprotocol.io) 伺服器（stdio）。AI 助理可用它在 Branchfile 目前開啟的資料夾裡找檔案，並讓畫面跳到該檔案、在上面播放水波紋。**只做尋找與顯示**：不提供刪除、移動、重新命名、寫入或執行，也不讀取檔案內容（只回傳檔名、路徑、大小、修改時間）。
 
@@ -115,15 +125,23 @@ Branchfile 沒有執行時，`search_files` 與 `reveal_file` 會自動開啟它
 | `reveal_file` | 顯示指定的檔案或資料夾：展開分支、翻頁、置中、選取並播放水波紋。路徑必須在目前工作區內。 |
 | `get_app_state` | 回傳目前的工作區、檢視中的資料夾、選取項目、畫面上的名稱、排列與配色，以及目前時間（UTC 與 UTC+8），方便把「上週」轉成篩選條件。 |
 
-設定方式（本程式不會自動修改任何助理的設定檔，請自行複製貼上，並把路徑換成你放置 `Branchfile.exe` 的位置）：
+設定方式（本程式不會修改任何 Agent 的設定檔）。Agents 頁會直接給你填好實際路徑的版本；手動抄寫時，把路徑換成你放置 `Branchfile.exe` 的位置。
 
-Claude Code：
+Claude Code（`"--"` 要加引號，否則 PowerShell 會把它吃掉）：
 
 ```sh
-claude mcp add --scope user branchfile -- "C:\Tools\Branchfile\Branchfile.exe" --mcp
+claude mcp add --scope user branchfile "--" "C:\Tools\Branchfile\Branchfile.exe" --mcp
 ```
 
-大多數支援 MCP 的用戶端（例如 Claude Desktop、Cursor）使用的 JSON 設定：
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.branchfile]
+command = "C:\\Tools\\Branchfile\\Branchfile.exe"
+args = ["--mcp"]
+```
+
+Gemini CLI（`~/.gemini/settings.json`），以及 Claude Desktop、Cursor 等使用 `mcpServers` 的用戶端：
 
 ```json
 {
@@ -136,12 +154,20 @@ claude mcp add --scope user branchfile -- "C:\Tools\Branchfile\Branchfile.exe" -
 }
 ```
 
-Codex（`~/.codex/config.toml`）：
+OMP（`~/.omp/agent/mcp.json`）格式同上，`branchfile` 內多一行 `"type": "stdio"`。
 
-```toml
-[mcp_servers.branchfile]
-command = "C:\\Tools\\Branchfile\\Branchfile.exe"
-args = ["--mcp"]
+OpenCode（`~/.config/opencode/opencode.jsonc`）：
+
+```json
+{
+  "mcp": {
+    "branchfile": {
+      "type": "local",
+      "command": ["C:\\Tools\\Branchfile\\Branchfile.exe", "--mcp"],
+      "enabled": true
+    }
+  }
+}
 ```
 
 Linux 請把路徑換成 `branchfile` 執行檔的位置。設定前請先在 Branchfile 開啟過一次想搜尋的資料夾，之後直接對助理說「幫我找上週修改的預算 xlsx」。

@@ -87,9 +87,8 @@ pub fn serve(
     data: &Path,
     app: &dyn launch::Starter,
 ) -> io::Result<()> {
-    let call = |name: &str, arguments: &Value| {
-        launch::call(data, app, launch::START_LIMIT, name, arguments)
-    };
+    // The name the client gives in `initialize`, passed on to the window.
+    let mut client = None;
     for line in input.lines() {
         let line = line?;
         // Some Windows hosts put a byte order mark in front of the first message.
@@ -98,7 +97,17 @@ pub fn serve(
             continue;
         }
         let reply = match serde_json::from_str::<Value>(line) {
-            Ok(message) => handle(&message, &call),
+            Ok(message) => {
+                if message["method"] == "initialize" {
+                    client = message["params"]["clientInfo"]["name"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                handle(&message, &|name, arguments| {
+                    let client = client.as_deref();
+                    launch::call(data, app, launch::START_LIMIT, name, arguments, client)
+                })
+            }
             Err(_) => Some(error(Value::Null, -32700, "parse error")),
         };
         if let Some(reply) = reply {

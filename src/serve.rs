@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     bridge::{Answer, Ask, Bridge, Job},
-    tools,
+    guide, tools,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -48,6 +48,20 @@ impl Manager {
     fn answer(&mut self, ask: Ask, w: &Window, cx: &mut Context<Self>) -> Result<Answer, String> {
         match ask {
             Ask::State => Ok(Answer::State(self.app_state())),
+            Ask::Seen { tool, client } => {
+                self.last_request = Some(guide::LastRequest {
+                    at: std::time::SystemTime::now(),
+                    tool,
+                    client: client.map(|c| {
+                        c.chars()
+                            .filter(|c| !c.is_control())
+                            .take(60)
+                            .collect::<String>()
+                    }),
+                });
+                cx.notify();
+                Ok(Answer::Done)
+            }
             Ask::Reveal(path) => {
                 if self.root.path.as_os_str().is_empty() {
                     return Err("no folder is open in Branchfile".into());

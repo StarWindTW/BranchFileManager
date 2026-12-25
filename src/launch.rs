@@ -39,10 +39,11 @@ pub fn call(
     limit: Duration,
     name: &str,
     arguments: &Value,
+    client: Option<&str>,
 ) -> Result<tools::Out, String> {
     let opens = matches!(name, tools::SEARCH | tools::REVEAL);
     if !(opens || name == tools::STATE) || bridge::probe(data).is_some() {
-        return bridge::call(data, name, arguments);
+        return bridge::call(data, name, arguments, client);
     }
     if !opens {
         return Ok(closed_state(SystemTime::now()));
@@ -51,7 +52,7 @@ pub fn call(
     if opened.started && opened.folder.is_none() {
         return Err("Branchfile was not running, so it was opened on its home page: there is no last-used folder, or that folder no longer exists. Ask the user to pick a folder in the Branchfile window, then try again. Do not guess a folder.".into());
     }
-    let mut out = bridge::call(data, name, arguments)?;
+    let mut out = bridge::call(data, name, arguments, client)?;
     if opened.started {
         let folder = opened.folder.unwrap_or_default();
         out.text = format!(
@@ -330,7 +331,7 @@ mod tests {
                             folder: root.clone(),
                             ..Default::default()
                         }),
-                        Ask::Reveal(_) => Answer::Done,
+                        Ask::Reveal(_) | Ask::Seen { .. } => Answer::Done,
                     };
                     let _ = job.reply.send(Ok(answer));
                 }
@@ -368,7 +369,8 @@ mod tests {
         dir
     }
     fn search(data: &Path, app: &Fake) -> Result<tools::Out, String> {
-        call(data, app, LIMIT, tools::SEARCH, &json!({"query": "plan"}))
+        let query = json!({"query": "plan"});
+        call(data, app, LIMIT, tools::SEARCH, &query, None)
     }
 
     #[::core::prelude::v1::test]
@@ -389,7 +391,7 @@ mod tests {
         let (data, root) = (tempfile::tempdir().unwrap(), files());
         let app = Fake::new(Mode::Opens, data.path(), Some(root.path()));
         let arguments = json!({"path": "plan.md"});
-        let out = call(data.path(), &app, LIMIT, tools::REVEAL, &arguments).unwrap();
+        let out = call(data.path(), &app, LIMIT, tools::REVEAL, &arguments, None).unwrap();
         assert_eq!(out.data["started_app"], true);
         assert_eq!(app.starts(), 1);
     }
@@ -398,10 +400,10 @@ mod tests {
     fn state_and_unknown_tools_never_open_a_window() {
         let data = tempfile::tempdir().unwrap();
         let app = Fake::new(Mode::Opens, data.path(), None);
-        let out = call(data.path(), &app, LIMIT, tools::STATE, &json!({})).unwrap();
+        let out = call(data.path(), &app, LIMIT, tools::STATE, &json!({}), None).unwrap();
         assert_eq!(out.data["running"], false);
         assert!(out.text.contains("not running") && out.text.contains("search_files"));
-        assert!(call(data.path(), &app, LIMIT, "delete_file", &json!({})).is_err());
+        assert!(call(data.path(), &app, LIMIT, "delete_file", &json!({}), None).is_err());
         assert_eq!(app.starts(), 0);
     }
 

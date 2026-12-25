@@ -322,11 +322,20 @@ impl Manager {
                     .font_weight(FontWeight::BOLD)
                     .child("Agents"),
             )
+            .child(self.connect_section(cx))
             .child(
                 div()
-                    .text_color(rgb(p.gray))
-                    .child("本機整理助手　·　僅整理工作區根目錄的檔案，保留子資料夾內容。"),
-            );
+                    .mt_4()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("檔案整理助手"),
+            )
+            .child(div().text_color(rgb(p.gray)).child(
+                "這是 Branchfile 內建的本機小工具，和 AI Agent 無關。僅整理工作區根目錄的檔案，保留子資料夾內容。",
+            ));
         if self.root.path.as_os_str().is_empty() {
             return page.child("請先到首頁開啟要整理的工作區。");
         }

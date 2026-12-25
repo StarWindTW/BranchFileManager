@@ -26,10 +26,11 @@ pub fn remember(history: &mut Vec<PathBuf>, path: &Path) {
     history.insert(0, path.to_owned());
 }
 impl Manager {
-    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         self.plan = None;
         self.recording = false;
         self.message.clear();
+        self.copied = None;
         self.menu = None;
         self.drag = None;
         self.resizing = None;
@@ -208,7 +209,8 @@ impl Manager {
                 .child(s)
         };
         let mut body = div()
-            .id("dashboard")
+            // Each page keeps its own scroll position.
+            .id(("dashboard", self.page as usize))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -382,6 +384,9 @@ impl Manager {
                     .text_color(rgb(p.gray))
                     .child("為工作區命名並選擇資料夾，或繼續上次的進度。"),
             );
+        if self.guide {
+            body = body.child(self.guide_card(cx));
+        }
         if !self.message.is_empty() && self.editing.is_none() {
             body = body.child(
                 div()
