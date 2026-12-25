@@ -110,41 +110,44 @@ impl Manager {
             .unwrap_or_default();
         cx.notify();
     }
+    /// Asks for the folder of a new workspace. The picker must not run on the
+    /// window's thread: a modal dialog there delivers timers and messages while
+    /// the app is still borrowed, and the first one (the name box's blinking
+    /// cursor) panics inside a window procedure, which aborts the program.
     pub fn choose(&mut self, name: String, cx: &mut Context<Self>) {
-        #[cfg(windows)]
-        match win::choose_folder() {
-            Ok(Some(path)) => self.switch(path, Some(name), cx),
-            Ok(None) => (),
-            Err(e) => {
-                self.message = e.to_string();
-                cx.notify()
-            }
+        if self.picking {
+            return;
         }
-        #[cfg(not(windows))]
-        {
-            let pick = cx.prompt_for_paths(PathPromptOptions {
-                directories: true,
-                files: false,
-                multiple: false,
-                prompt: Some("建立工作區".into()),
-            });
-            cx.spawn(async move |this, cx| {
-                let result = pick.await;
-                let _ = this.update(cx, |this, cx| match result {
+        self.picking = true;
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            directories: true,
+            files: false,
+            multiple: false,
+            prompt: Some("建立工作區".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = pick.await;
+            let _ = this.update(cx, |this, cx| {
+                this.picking = false;
+                match result {
                     Ok(Ok(Some(mut paths))) => {
                         if let Some(path) = paths.pop() {
                             this.switch(path, Some(name), cx)
                         }
                     }
                     Ok(Ok(None)) => (),
-                    _ => {
+                    Ok(Err(e)) => {
+                        this.message = format!("無法開啟資料夾選擇器 · {e}");
+                        cx.notify()
+                    }
+                    Err(_) => {
                         this.message = "無法開啟資料夾選擇器".into();
                         cx.notify()
                     }
-                });
-            })
-            .detach();
-        }
+                }
+            });
+        })
+        .detach();
     }
     pub fn sidebar(&self, cx: &Context<Self>) -> Div {
         let p = reader::palette(self.dark);
@@ -494,4 +497,66 @@ fn reopening_moves_workspace_to_front() {
     let mut paths = vec!["first".into(), "second".into()];
     remember(&mut paths, Path::new("second"));
     assert_eq!(paths, [PathBuf::from("second"), PathBuf::from("first")]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+
+    /// Adding a folder once ran a modal dialog on the window's thread, which
+    /// aborted the program. `choose` must hand the picker to the platform and
+    /// return at once. A dialog of its own would block here, so time it out.
+    #[::core::prelude::v1::test]
+    fn adding_a_folder_leaves_the_window_thread_free() {
+        let done = Arc::new(AtomicBool::new(false));
+        let watched = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            if !watched.load(Ordering::SeqCst) {
+                // Written directly: the harness would swallow `eprintln!`.
+                let why = b"the folder picker blocked the window thread\n";
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), why);
+                std::process::exit(101);
+            }
+        });
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|w, cx| {
+            let input = cx.new(|cx| InputState::new(w, cx));
+            let page_input = cx.new(|cx| InputState::new(w, cx));
+            Manager::empty(input, page_input)
+        });
+        let choose = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |this, _, cx| this.choose("name".into(), cx))
+                .unwrap();
+        };
+
+        // A second request while the picker is open does not open another.
+        choose(&mut cx);
+        choose(&mut cx);
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files);
+            None
+        });
+        assert!(!cx.did_prompt_for_paths());
+        cx.run_until_parked();
+
+        // After cancelling it can be asked again, and the answer is used.
+        // A folder that does not exist, so that nothing is saved.
+        let missing = std::env::temp_dir().join("branchfile-no-such-folder");
+        choose(&mut cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![missing.clone()]));
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |this, _, _| {
+                assert!(this.message.contains("branchfile-no-such-folder"));
+                assert!(this.page == Page::Home);
+                assert!(!this.picking);
+            })
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+    }
 }

@@ -2,6 +2,7 @@
 mod agents;
 mod bridge;
 mod colors;
+mod crash;
 mod dialog;
 mod direction;
 mod finder;
@@ -274,6 +275,8 @@ struct Manager {
     spotlight: Option<(PathBuf, Instant)>,
     ripple_timer: Option<Task<()>>,
     autosave: Option<Task<()>>,
+    /// The system folder picker is open.
+    picking: bool,
     page: Page,
     names: workspace::Names,
     history: Vec<PathBuf>,
@@ -304,6 +307,60 @@ struct Manager {
     resizing: Option<(Pixels, Pixels)>,
     serial: usize,
     message: String,
+}
+impl Manager {
+    /// The home page with nothing loaded and default settings.
+    fn empty(input: Entity<InputState>, page_input: Entity<InputState>) -> Self {
+        Manager {
+            pagination: Default::default(),
+            page_input,
+            glass: Default::default(),
+            sorting: Default::default(),
+            colors: Default::default(),
+            orders: Default::default(),
+            last_page: Page::Home,
+            transition: None,
+            shortcut: Default::default(),
+            recording: false,
+            direction: Default::default(),
+            scheme: Default::default(),
+            thumbs: thumbs::Cache::new(false),
+            bridge: None,
+            theme_slide: None,
+            spotlight: None,
+            ripple_timer: None,
+            autosave: None,
+            picking: false,
+            page: Page::Home,
+            names: Default::default(),
+            history: vec![],
+            opened: workspace::now(),
+            search: None,
+            dark: false,
+            agent_root: None,
+            plan: None,
+            root: Node::unloaded(),
+            folder_key: vec![],
+            selected: vec![],
+            zoom_motion: None,
+            fit: true,
+            glide: Default::default(),
+            zoom: 1.,
+            offset: Point::default(),
+            drag: None,
+            input,
+            menu: None,
+            preview: None,
+            slide: None,
+            reveal: 0.,
+            split: 0.38,
+            resizing: None,
+            serial: 0,
+            editing: None,
+            picker: Default::default(),
+            message: String::new(),
+        }
+    }
 }
 /// Where every card of the circular arrangement is headed and where it was
 /// last drawn, so a changed layout slides into place instead of jumping.
@@ -584,6 +641,25 @@ impl Manager {
         })
         .detach();
     }
+    /// Runs a shell call off the window's thread: these can show dialogs of
+    /// their own, which there would abort the program (see `choose`).
+    #[cfg(windows)]
+    fn shell(
+        &mut self,
+        cx: &mut Context<Self>,
+        call: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) {
+        let job = cx.background_spawn(async move { call() });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = e.to_string();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     fn act(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) -> io::Result<()> {
         self.message.clear();
         self.menu = None;
@@ -710,7 +786,10 @@ impl Manager {
             }
             Action::Reveal => {
                 #[cfg(windows)]
-                win::reveal(&n.path)?;
+                {
+                    let path = n.path.clone();
+                    self.shell(cx, move || win::reveal(&path));
+                }
                 #[cfg(not(windows))]
                 {
                     let mut child = std::process::Command::new("xdg-open")
@@ -721,7 +800,10 @@ impl Manager {
             }
             Action::Open => {
                 #[cfg(windows)]
-                win::open(&n.path)?;
+                {
+                    let path = n.path.clone();
+                    self.shell(cx, move || win::open(&path));
+                }
                 #[cfg(not(windows))]
                 {
                     let mut child = std::process::Command::new("xdg-open")
@@ -2259,6 +2341,7 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     ))
 }
 fn main() -> io::Result<()> {
+    crash::install();
     if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
         std::process::exit(mcp::run());
     }
@@ -2326,51 +2409,25 @@ fn main() -> io::Result<()> {
                     cx.new(|cx| InputState::new(w, cx).default_value(pagination.limit.to_string()));
                 let manager = cx.new(|_| Manager {
                     pagination,
-                    page_input,
-                    glass: Default::default(),
-                    sorting: Default::default(),
                     colors,
                     orders,
                     last_page: page,
-                    transition: None,
                     shortcut: workspace::shortcut(),
-                    recording: false,
                     direction,
                     scheme: workspace::scheme(),
                     thumbs: thumbs::Cache::new(workspace::thumbnails()),
-                    bridge: None,
-                    theme_slide: None,
-                    spotlight: None,
-                    ripple_timer: None,
-                    autosave: None,
                     page,
                     names,
                     history,
-                    opened: workspace::now(),
-                    search: None,
                     dark,
                     agent_root: agents::bind(&root.path),
-                    plan: None,
                     root,
-                    folder_key: vec![],
-                    selected: vec![],
-                    zoom_motion: None,
                     fit: first_run,
-                    glide: Default::default(),
                     zoom,
                     offset: point(px(x), px(y)),
-                    drag: None,
-                    input,
-                    menu: None,
-                    preview: None,
-                    slide: None,
-                    reveal: 0.,
                     split,
-                    resizing: None,
-                    serial: 0,
-                    editing: None,
-                    picker: Default::default(),
                     message: notice,
+                    ..Manager::empty(input, page_input)
                 });
                 let owner = manager.downgrade();
                 cx.intercept_keystrokes(move |event, w, cx| {

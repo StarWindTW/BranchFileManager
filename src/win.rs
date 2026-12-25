@@ -1,8 +1,8 @@
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     io,
-    os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    os::windows::ffi::OsStrExt,
+    path::Path,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -15,37 +15,18 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-pub fn choose_folder() -> io::Result<Option<PathBuf>> {
-    let mut display = [0u16; 260];
-    let mut path = [0u16; 260];
-    let info = BROWSEINFOW {
-        pszDisplayName: display.as_mut_ptr(),
-        lpszTitle: windows_sys::w!("選擇要用 Branchfile 管理的資料夾"),
-        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-        ..Default::default()
-    };
-    // Both buffers live through the modal call. Release the shell PIDL and
-    // balance COM initialization before GPUI takes over the thread.
-    unsafe {
-        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        if hr < 0 {
-            return Err(io::Error::other(format!("COM {hr:x}")));
+/// Shell calls expect COM on the calling thread.
+struct Apartment(bool);
+impl Apartment {
+    fn new() -> Self {
+        Self(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() }
         }
-        let id = SHBrowseForFolderW(&info);
-        let result = if id.is_null() {
-            Ok(None)
-        } else {
-            let ok = SHGetPathFromIDListW(id, path.as_mut_ptr());
-            CoTaskMemFree(id.cast());
-            if ok == 0 {
-                Err(io::Error::other("無法取得資料夾位置"))
-            } else {
-                let end = path.iter().position(|&v| v == 0).unwrap_or(path.len());
-                Ok(Some(PathBuf::from(OsString::from_wide(&path[..end]))))
-            }
-        };
-        CoUninitialize();
-        result
     }
 }
 
@@ -60,6 +41,7 @@ pub fn rename(src: &Path, dest: &Path) -> io::Result<()> {
 }
 
 pub fn open(path: &Path) -> io::Result<()> {
+    let _com = Apartment::new();
     let file = wide(path.as_os_str());
     let code = unsafe {
         ShellExecuteW(
@@ -160,6 +142,7 @@ pub fn copy_file(path: &Path) -> io::Result<()> {
 }
 
 pub fn reveal(path: &Path) -> io::Result<()> {
+    let _com = Apartment::new();
     let file = wide(path.as_os_str());
     // With cidl=0 the shell selects the item named by the absolute PIDL.
     unsafe {
