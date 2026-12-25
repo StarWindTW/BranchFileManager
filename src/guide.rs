@@ -197,6 +197,12 @@ Gemini CLI、Claude Desktop、Cursor 和其他用戶端（JSON）：
     )
 }
 
+/// `2026-12-25 16:47:45`, in UTC+8 like every time the app shows.
+fn readable(at: SystemTime) -> String {
+    let time = finder::format_time(at);
+    time.get(..19).unwrap_or(&time).replace('T', " ")
+}
+
 /// A rounded box in the look of the settings page.
 fn card(p: &reader::Palette) -> Div {
     div()
@@ -306,7 +312,7 @@ impl Manager {
         let last = match &self.last_request {
             Some(last) => format!(
                 "最近一次 Agent 請求：{}　·　{}{}",
-                finder::format_time(last.at),
+                readable(last.at),
                 last.tool,
                 last.client
                     .as_ref()
@@ -581,6 +587,12 @@ mod tests {
         assert_eq!(shell(r"C:\it's $x\x.exe", true), r"'C:\it''s $x\x.exe'");
         assert_eq!(shell("/a b/it's", false), r"'/a b/it'\''s'");
         assert!(claude_command("x").starts_with("claude mcp add --scope user branchfile \"--\" "));
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_request_time_is_easy_to_read() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(3_600);
+        assert_eq!(readable(at), "1970-01-01 09:00:00");
     }
 
     #[::core::prelude::v1::test]
