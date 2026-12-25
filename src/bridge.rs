@@ -23,10 +23,15 @@ use std::{
 
 pub const NOT_RUNNING: &str =
     "Branchfile is not running. Open the Branchfile app, open a folder in it, then try again.";
+const STALE: &str =
+    "something else is using Branchfile's port (stale bridge.json); start Branchfile again";
+const WRONG_TOKEN: &str = "wrong token: this is not the Branchfile that started this connection";
 const FILE: &str = "bridge.json";
 /// One request is one line; anything longer is refused.
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_CLIENTS: usize = 8;
+/// Loopback answers at once; Windows otherwise spends 2 s on a closed port.
+const CONNECT: Duration = Duration::from_millis(500);
 const UI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A question for the window; the answer goes back through `reply`.
@@ -207,9 +212,7 @@ fn serve(stream: &TcpStream, token: &str, host: &dyn Host) -> io::Result<()> {
         let request: Value =
             serde_json::from_str(line.trim()).map_err(|_| "malformed request".to_owned())?;
         if !request["token"].as_str().is_some_and(|t| same(t, token)) {
-            return Err(
-                "wrong token: this is not the Branchfile that started this connection".to_owned(),
-            );
+            return Err(WRONG_TOKEN.to_owned());
         }
         let name = request["tool"].as_str().ok_or("missing tool name")?;
         let cancel = AtomicBool::new(false);
@@ -218,17 +221,40 @@ fn serve(stream: &TcpStream, token: &str, host: &dyn Host) -> io::Result<()> {
     respond(stream, &result)
 }
 
+/// `None` when no window of ours answers: no discovery file, one left behind
+/// by a crash, or its port now belongs to another program. Otherwise the folder
+/// the window has open (if any), or why it cannot say just now.
+pub fn probe(dir: &Path) -> Option<Result<Option<String>, String>> {
+    // Longer than the app's own wait for its window, so a busy app still counts.
+    let wait = UI_TIMEOUT + Duration::from_secs(2);
+    match ask(dir, tools::STATE, &json!({}), wait) {
+        Ok(out) => Some(Ok(out.data["workspace"].as_str().map(str::to_owned))),
+        Err(e)
+            if [NOT_RUNNING, STALE, WRONG_TOKEN].contains(&e.as_str())
+                || e.starts_with("could not reach Branchfile")
+                || e.starts_with("Branchfile did not answer:") =>
+        {
+            None
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// Asks the running app (found through the discovery file in `dir`) to run a tool.
 pub fn call(dir: &Path, tool: &str, arguments: &Value) -> Result<Out, String> {
+    ask(dir, tool, arguments, Duration::from_secs(60))
+}
+
+fn ask(dir: &Path, tool: &str, arguments: &Value, wait: Duration) -> Result<Out, String> {
     let text = fs::read_to_string(dir.join(FILE)).map_err(|_| NOT_RUNNING.to_owned())?;
     let found: Value = serde_json::from_str(&text).map_err(|_| NOT_RUNNING.to_owned())?;
     let (Some(port), Some(token)) = (found["port"].as_u64(), found["token"].as_str()) else {
         return Err(NOT_RUNNING.into());
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port as u16));
-    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
-        .map_err(|_| NOT_RUNNING.to_owned())?;
-    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    let stream =
+        TcpStream::connect_timeout(&address, CONNECT).map_err(|_| NOT_RUNNING.to_owned())?;
+    stream.set_read_timeout(Some(wait)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let request = json!({ "token": token, "tool": tool, "arguments": arguments });
     (&stream)
@@ -238,10 +264,7 @@ pub fn call(dir: &Path, tool: &str, arguments: &Value) -> Result<Out, String> {
     BufReader::new((&stream).take(8 * 1024 * 1024))
         .read_line(&mut line)
         .map_err(|e| format!("Branchfile did not answer: {e}"))?;
-    let answer: Value = serde_json::from_str(line.trim()).map_err(|_| {
-        "something else is using Branchfile's port (stale bridge.json); start Branchfile again"
-            .to_owned()
-    })?;
+    let answer: Value = serde_json::from_str(line.trim()).map_err(|_| STALE.to_owned())?;
     if answer["ok"] == true {
         Ok(Out {
             text: answer["text"].as_str().unwrap_or_default().to_owned(),

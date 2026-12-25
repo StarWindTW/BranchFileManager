@@ -10,6 +10,7 @@ use direction::Direction;
 mod glass;
 mod goo;
 mod home;
+mod launch;
 mod order;
 mod submenu;
 use order::DragLabel;
@@ -2203,10 +2204,24 @@ fn main() -> io::Result<()> {
     }
     let mut names = workspace::Names::new();
     let mut history = workspace::history(&mut names);
-    let mut root = if let Some(path) = std::env::args_os().nth(1) {
-        home::open(path.into())?
-    } else {
-        Node::unloaded()
+    let mut notice = String::new();
+    let mut root = match std::env::args_os().nth(1) {
+        // Used by the MCP server: the last folder, or the home page. Never another.
+        Some(flag) if flag == launch::OPEN_LAST => {
+            match history.first().map(|last| home::open(last.clone())) {
+                Some(Ok(root)) => root,
+                Some(Err(_)) => {
+                    notice = "上次使用的資料夾已無法開啟，請從首頁選擇工作區".into();
+                    Node::unloaded()
+                }
+                None => {
+                    notice = "請從首頁選擇或建立工作區".into();
+                    Node::unloaded()
+                }
+            }
+        }
+        Some(path) => home::open(path.into())?,
+        None => Node::unloaded(),
     };
     let page = if root.path.as_os_str().is_empty() {
         Page::Home
@@ -2292,7 +2307,7 @@ fn main() -> io::Result<()> {
                     serial: 0,
                     editing: None,
                     picker: Default::default(),
-                    message: String::new(),
+                    message: notice,
                 });
                 let owner = manager.downgrade();
                 cx.intercept_keystrokes(move |event, w, cx| {

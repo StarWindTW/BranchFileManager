@@ -44,7 +44,7 @@ pub fn definitions() -> Value {
         {
             "name": SEARCH,
             "title": "Search files in the open Branchfile workspace",
-            "description": "Find files and folders inside the folder that is currently open in the Branchfile app. Matches names and paths and filters by type, modified time and size; it never reads file contents. By default the best match is also shown in the app: its branches open, the view moves to it and a water ripple plays on it, so the user sees where it is. Use this when the user asks you to find or show a file. Results are metadata only (name, path, size, modified time).",
+            "description": "Find files and folders inside the folder that is currently open in the Branchfile app. Matches names and paths and filters by type, modified time and size; it never reads file contents. By default the best match is also shown in the app: its branches open, the view moves to it and a water ripple plays on it, so the user sees where it is. Use this when the user asks you to find or show a file. Results are metadata only (name, path, size, modified time). If Branchfile is not running, this call starts it with the folder the user used last; if there is no such folder it opens on its home page and you must ask the user to pick one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -105,7 +105,7 @@ pub fn definitions() -> Value {
         {
             "name": REVEAL,
             "title": "Show a file in the Branchfile map",
-            "description": "Show one file or folder in the Branchfile app: its parent branches open, the view moves to it, it is selected and a water ripple plays on it. Use it to point at a result of search_files other than the first one. It only changes what the app displays; the file itself is untouched.",
+            "description": "Show one file or folder in the Branchfile app: its parent branches open, the view moves to it, it is selected and a water ripple plays on it. Use it to point at a result of search_files other than the first one. It only changes what the app displays; the file itself is untouched. If Branchfile is not running, this call starts it with the folder the user used last.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,7 +128,7 @@ pub fn definitions() -> Value {
         {
             "name": STATE,
             "title": "Read what Branchfile is showing",
-            "description": "Report what the Branchfile app is showing now: the open workspace folder, the folder in view, the selected item, the names visible on screen, the layout and colour scheme, and the current date and time (UTC and UTC+8) so relative dates like \"last week\" can be turned into filters. Changes nothing.",
+            "description": "Report what the Branchfile app is showing now: the open workspace folder, the folder in view, the selected item, the names visible on screen, the layout and colour scheme, and the current date and time (UTC and UTC+8) so relative dates like \"last week\" can be turned into filters. Changes nothing and never starts the app: when it is not running this says so, and a search will open it.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": {
                 "title": "Read app state",

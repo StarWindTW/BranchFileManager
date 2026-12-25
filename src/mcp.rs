@@ -3,7 +3,7 @@
 //! It holds no files and no state. Every tool call is passed to the running
 //! app through the loopback bridge, so the app is the only thing that ever
 //! looks at the user's folders. Messages are one JSON object per line.
-use crate::{bridge, tools};
+use crate::{launch, tools};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -11,7 +11,7 @@ use std::{
 };
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const INSTRUCTIONS: &str = "Tools for finding files in the folder that is open in the Branchfile desktop app and showing them there. They only look at names, paths, sizes and times - never file contents - and cannot change, move, delete or run anything. The Branchfile app must be running with a folder open. search_files finds and (by default) shows the best match with a ripple; reveal_file shows a specific item; get_app_state tells you what is open and the current date.";
+const INSTRUCTIONS: &str = "Tools for finding files in the folder that is open in the Branchfile desktop app and showing them there. They only look at names, paths, sizes and times - never file contents - and cannot change, move, delete or run anything. If the app is not running, search_files and reveal_file start it with the folder the user used last; if there is none, it opens on its home page and the user has to pick a folder. search_files finds and (by default) shows the best match with a ripple; reveal_file shows a specific item; get_app_state tells you what is open and the current date.";
 
 fn error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
@@ -81,8 +81,15 @@ pub fn handle(
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-pub fn serve(input: impl BufRead, mut output: impl Write, data: &Path) -> io::Result<()> {
-    let call = |name: &str, arguments: &Value| bridge::call(data, name, arguments);
+pub fn serve(
+    input: impl BufRead,
+    mut output: impl Write,
+    data: &Path,
+    app: &dyn launch::Starter,
+) -> io::Result<()> {
+    let call = |name: &str, arguments: &Value| {
+        launch::call(data, app, launch::START_LIMIT, name, arguments)
+    };
     for line in input.lines() {
         let line = line?;
         // Some Windows hosts put a byte order mark in front of the first message.
@@ -111,7 +118,8 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    match serve(io::stdin().lock(), io::stdout().lock(), &data) {
+    let input = io::stdin().lock();
+    match serve(input, io::stdout().lock(), &data, &launch::ThisExe) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("branchfile --mcp: {e}");
@@ -191,23 +199,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn the_stdio_loop_survives_garbage_and_reports_the_app_missing() {
+    fn the_stdio_loop_survives_garbage_and_opens_nothing_for_harmless_requests() {
         let data = tempfile::tempdir().unwrap();
-        let input = "\u{feff}not json\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_app_state\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        struct NeverStart;
+        impl launch::Starter for NeverStart {
+            fn start(&self) -> io::Result<Box<dyn launch::Started>> {
+                panic!("initialize, tools/list and get_app_state must not open a window")
+            }
+        }
+        let input = "\u{feff}not json\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_app_state\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}\n";
         let mut out = vec![];
-        serve(input.as_bytes(), &mut out, data.path()).unwrap();
+        serve(input.as_bytes(), &mut out, data.path(), &NeverStart).unwrap();
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["error"]["code"], -32700);
-        assert_eq!(lines[1]["result"]["isError"], true);
-        assert_eq!(
-            lines[1]["result"]["content"][0]["text"],
-            bridge::NOT_RUNNING
-        );
+        assert_eq!(lines[1]["result"]["isError"], false);
+        assert_eq!(lines[1]["result"]["structuredContent"]["running"], false);
         assert_eq!(lines[2]["id"], 2);
     }
 }

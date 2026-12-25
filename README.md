@@ -83,7 +83,15 @@ cargo run --locked -- "$HOME"
 
 `Branchfile.exe --mcp` 是一個 [Model Context Protocol](https://modelcontextprotocol.io) 伺服器（stdio）。AI 助理可用它在 Branchfile 目前開啟的資料夾裡找檔案，並讓畫面跳到該檔案、在上面播放水波紋。**只做尋找與顯示**：不提供刪除、移動、重新命名、寫入或執行，也不讀取檔案內容（只回傳檔名、路徑、大小、修改時間）。
 
-運作方式：Branchfile 啟動時只在本機 `127.0.0.1` 的隨機連接埠監聽，並產生每次啟動都不同的隨機權杖，連同連接埠寫入 `%LOCALAPPDATA%\Branchfile\bridge.json`（Linux 為 `$XDG_STATE_HOME/Branchfile/bridge.json`，權限 600）。`--mcp` 程序讀取該檔後帶著權杖轉交請求，沒有權杖的連線一律拒絕。正常關閉時此檔會刪除。Branchfile 沒有執行或沒有開啟資料夾時，工具會回覆明確的錯誤訊息，請先開啟 Branchfile 並進入一個工作區。
+運作方式：Branchfile 啟動時只在本機 `127.0.0.1` 的隨機連接埠監聽，並產生每次啟動都不同的隨機權杖，連同連接埠寫入 `%LOCALAPPDATA%\Branchfile\bridge.json`（Linux 為 `$XDG_STATE_HOME/Branchfile/bridge.json`，權限 600）。`--mcp` 程序讀取該檔後帶著權杖轉交請求，沒有權杖的連線一律拒絕。正常關閉時此檔會刪除。
+
+Branchfile 沒有執行時，`search_files` 與 `reveal_file` 會自動開啟它，等畫面就緒後照常搜尋、定位並播放水波紋：
+
+- 開啟的是你上次使用的資料夾。沒有上次的資料夾、或它已經不存在時，只會開到首頁，工具回覆訊息請你自己選資料夾，絕不猜測。
+- 只有這兩個工具會開啟視窗。啟動 AI 助理、連線（`initialize`、`tools/list`）與 `get_app_state` 都不會；`get_app_state` 只回報尚未執行。
+- MCP 只能啟動它自己這個執行檔（固定參數 `--open-last`），助理傳來的任何內容都不會進入命令列，也無法啟動其他程式。
+- 多個助理同時呼叫只會開一個視窗；當機留下的舊 `bridge.json` 會被忽略；30 秒內開不起來會回覆錯誤（並結束這次啟動的行程）。開啟的視窗在助理結束後仍會保留。
+- Branchfile 已開啟但停在首頁時，工具會請你先開啟資料夾，不會替你切換。
 
 工具：
 
@@ -98,7 +106,7 @@ cargo run --locked -- "$HOME"
 Claude Code：
 
 ```sh
-claude mcp add branchfile -- "C:\Tools\Branchfile\Branchfile.exe" --mcp
+claude mcp add --scope user branchfile -- "C:\Tools\Branchfile\Branchfile.exe" --mcp
 ```
 
 大多數支援 MCP 的用戶端（例如 Claude Desktop、Cursor）使用的 JSON 設定：
@@ -122,4 +130,4 @@ command = "C:\\Tools\\Branchfile\\Branchfile.exe"
 args = ["--mcp"]
 ```
 
-Linux 請把路徑換成 `branchfile` 執行檔的位置。設定完成後先啟動 Branchfile 並開啟資料夾，再對助理說「幫我找上週修改的預算 xlsx」。
+Linux 請把路徑換成 `branchfile` 執行檔的位置。設定前請先在 Branchfile 開啟過一次想搜尋的資料夾，之後直接對助理說「幫我找上週修改的預算 xlsx」。
