@@ -46,7 +46,7 @@
 
 ## Windows
 
-從 [Releases](https://github.com/StarWindTW/FileManager/releases) 下載 Windows x64 ZIP，解壓縮並執行 `Branchfile.exe`，選取管理的資料夾。也可以將資料夾拖到執行檔上。建議使用 Windows 11 x64。此版本未簽署，Windows 可能顯示安全性提示。可用 PowerShell 的 `Get-FileHash` 比對發行頁提供的 SHA-256。
+從 [Releases](https://github.com/StarWindTW/BranchFileManager/releases) 下載 Windows x64 ZIP（內含 `Branchfile.exe`、`README.md`、`LICENSE-MATERIAL` 與 `LICENSE-DOCXIDE`），解壓縮並執行 `Branchfile.exe`，選取管理的資料夾。也可以將資料夾拖到執行檔上。建議使用 Windows 11 x64。此版本未簽署，Windows 可能顯示安全性提示。可用 PowerShell 的 `Get-FileHash` 比對發行頁提供的 SHA-256。
 
 ## Linux X11
 

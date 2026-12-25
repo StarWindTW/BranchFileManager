@@ -31,7 +31,7 @@ jobs:
           zip="Branchfile-$TAG-windows-x64.zip"
           mv Branchfile-windows-x64.zip "$zip"
           unzip -t "$zip"
-          test "$(unzip -Z1 "$zip" | sort)" = "$(printf 'Branchfile.exe\nREADME.md')"
+          test "$(unzip -Z1 "$zip" | sort)" = "$(printf 'Branchfile.exe\nLICENSE-DOCXIDE\nLICENSE-MATERIAL\nREADME.md')"
           unzip "$zip"
           file Branchfile.exe | grep 'PE32+.*GUI.*x86-64'
           sha256sum "$zip" | tee "$zip.sha256" >> "$GITHUB_STEP_SUMMARY"
