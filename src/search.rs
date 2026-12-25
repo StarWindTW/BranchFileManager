@@ -482,7 +482,9 @@ impl Manager {
         self.preview = None;
         self.reveal = 0.;
         self.slide = None;
-        let (cards, pivot) = self.direction.arrange(&self.root, self.map_width(w) / 2.);
+        let (cards, pivot) =
+            self.direction
+                .arrange(&self.root, self.map_width(w) / 2., self.thumbs.on);
         if let Some(c) = cards
             .iter()
             .find(|c| c.index == self.selected && c.text.is_none())

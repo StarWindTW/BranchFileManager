@@ -68,6 +68,11 @@ fn frame(buf: image::RgbaImage) -> Picture {
     Arc::new(RenderImage::new([image::Frame::new(buf)]))
 }
 fn decode(bytes: Vec<u8>) -> Result<Picture, String> {
+    decode_scaled(bytes, 2000)
+}
+/// Decodes a picture the right way up, no longer than `side` pixels.
+pub fn decode_scaled(bytes: Vec<u8>, side: u32) -> Result<Picture, String> {
+    use image::ImageDecoder;
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(err)?;
@@ -76,10 +81,19 @@ fn decode(bytes: Vec<u8>) -> Result<Picture, String> {
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
     reader.limits(limits);
-    let mut pic = reader.decode().map_err(err)?;
-    if pic.width().max(pic.height()) > 2000 {
-        pic = pic.thumbnail(2000, 2000)
+    let mut decoder = reader.into_decoder().map_err(err)?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > 50_000_000 || decoder.total_bytes() > 192 << 20 {
+        return Err("圖片尺寸過大".into());
     }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut pic = image::DynamicImage::from_decoder(decoder).map_err(err)?;
+    if pic.width().max(pic.height()) > side {
+        pic = pic.thumbnail(side, side)
+    }
+    pic.apply_orientation(orientation);
     let mut buf = pic.into_rgba8();
     for p in buf.pixels_mut() {
         p.0.swap(0, 2)

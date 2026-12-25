@@ -55,7 +55,8 @@ struct Lobe {
 }
 #[derive(Clone, Copy, Default)]
 pub struct Shape {
-    compact: bool,
+    /// Card height beyond the folder card's, negative for short cards.
+    extra: f32,
     offset: Pos,
     stretch: Pos,
     bend: Pos,
@@ -67,7 +68,7 @@ impl Shape {
         // Compute the common span in canvas coordinates after the body stretches.
         let (x, y) = (f32::from(self.offset.x), f32::from(self.offset.y));
         let (w, h) = self.dimensions();
-        let peer_h = if other.compact { SHORT_H } else { H };
+        let peer_h = H + other.extra;
         let (side, gap, start, end, anchor, peer) = if dy >= y + h || dy + peer_h <= y {
             let below = dy >= y + h;
             (
@@ -114,7 +115,7 @@ impl Shape {
     fn dimensions(&self) -> (f32, f32) {
         (
             W + f32::from(self.stretch.x),
-            (if self.compact { SHORT_H } else { H }) + f32::from(self.stretch.y),
+            H + self.extra + f32::from(self.stretch.y),
         )
     }
     fn radius(&self) -> f32 {
@@ -251,15 +252,10 @@ impl Shape {
         .size_full()
     }
 }
-pub fn shapes(
-    cards: &[Card],
-    id: usize,
-    lag: Pos,
-    compact: &[bool],
-) -> std::collections::HashMap<usize, Shape> {
+pub fn shapes(cards: &[Card], id: usize, lag: Pos) -> std::collections::HashMap<usize, Shape> {
     let mut shapes = std::collections::HashMap::new();
     let mut active = Shape {
-        compact: compact[id],
+        extra: cards[id].height - H,
         ..Default::default()
     };
     active.stretch_body(lag);
@@ -269,13 +265,13 @@ pub fn shapes(
             continue;
         }
         let mut other = Shape {
-            compact: compact[i],
+            extra: b.height - H,
             ..Default::default()
         };
         active.join(
             &mut other,
             (b.x - a.x) * STRIDE,
-            b.y - a.y + (compact[i] as i32 - compact[id] as i32) as f32 * (H - SHORT_H) * 0.5,
+            b.y - a.y + (a.height - b.height) * 0.5,
         );
         if other.edges.iter().any(Option::is_some) {
             shapes.insert(i, other);

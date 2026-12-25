@@ -9,8 +9,8 @@ pub enum Direction {
 }
 
 impl Direction {
-    pub fn arrange(self, root: &Node, center: Pixels) -> (Vec<Card>, Pixels) {
-        self.preview(root, center, None, &[])
+    pub fn arrange(self, root: &Node, center: Pixels, thumbs: bool) -> (Vec<Card>, Pixels) {
+        self.preview(root, center, None, &[], thumbs)
     }
     pub fn preview(
         self,
@@ -18,6 +18,7 @@ impl Direction {
         center: Pixels,
         drag: Option<&order::Gesture>,
         folder_key: &[usize],
+        thumbs: bool,
     ) -> (Vec<Card>, Pixels) {
         let mut cards = vec![];
         let y = layout_preview(
@@ -27,6 +28,7 @@ impl Direction {
             &mut 0.,
             &mut cards,
             drag,
+            thumbs,
         );
         for card in &mut cards {
             card.x -= folder_key.len() as f32;
@@ -97,7 +99,7 @@ fn directions_preserve_branches_and_separate_labels() {
         ),
     };
     for mode in [Direction::Left, Direction::Right, Direction::Around] {
-        let (cards, pivot) = mode.arrange(&root, px(550.));
+        let (cards, pivot) = mode.arrange(&root, px(550.), false);
         assert_eq!(cards.len(), 32);
         assert_eq!(cards[0].y, 0.);
         for (i, c) in cards.iter().enumerate() {
@@ -148,8 +150,8 @@ fn nested_view_keeps_workspace_keys_and_local_geometry() {
         ]),
     );
     for direction in [Direction::Left, Direction::Right, Direction::Around] {
-        let (cards, pivot) = direction.preview(&root, px(550.), None, &[1, 0]);
-        let (local, local_pivot) = direction.arrange(root.get(&[1, 0]), px(550.));
+        let (cards, pivot) = direction.preview(&root, px(550.), None, &[1, 0], false);
+        let (local, local_pivot) = direction.arrange(root.get(&[1, 0]), px(550.), false);
         assert_eq!(pivot, local_pivot);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].index, [1, 0]);

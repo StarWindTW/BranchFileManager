@@ -202,9 +202,13 @@ fn position(c: &Card) -> Pos {
 impl Manager {
     pub fn start_sort(&mut self, source: Vec<usize>, w: &Window) {
         self.zoom_motion = None;
-        let (cards, _) =
-            self.direction
-                .preview(&self.root, self.map_width(w) / 2., None, &self.folder_key);
+        let (cards, _) = self.direction.preview(
+            &self.root,
+            self.map_width(w) / 2.,
+            None,
+            &self.folder_key,
+            self.thumbs.on,
+        );
         let (&target, parent) = source.split_last().unwrap();
         let mut slots = vec![];
         let mut origin = Point::default();
@@ -255,9 +259,13 @@ impl Manager {
             w.request_animation_frame();
         }
         let drag = self.sorting.active.as_ref();
-        let (mut cards, pivot) =
-            self.direction
-                .preview(&self.root, self.map_width(w) / 2., drag, &self.folder_key);
+        let (mut cards, pivot) = self.direction.preview(
+            &self.root,
+            self.map_width(w) / 2.,
+            drag,
+            &self.folder_key,
+            self.thumbs.on,
+        );
         if self.sorting.motions.is_empty() {
             return (cards, pivot);
         }

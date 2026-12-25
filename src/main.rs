@@ -13,6 +13,7 @@ mod home;
 mod launch;
 mod order;
 mod submenu;
+mod thumbs;
 use order::DragLabel;
 use submenu::{Menu, Sub};
 #[cfg(target_os = "linux")]
@@ -49,7 +50,7 @@ const INK: u32 = 0x162642;
 const INSET: f32 = 12.;
 const GAP: f32 = 14.;
 const PANE_RADIUS: f32 = 16.;
-const TOOLBAR_WIDTH: f32 = 184.;
+const TOOLBAR_WIDTH: f32 = 224.;
 const ACCENT: u32 = 0x2563eb;
 const GRAY: u32 = 0x506480;
 const LINE: u32 = 0xd7e2f2;
@@ -60,8 +61,8 @@ const RADIUS: f32 = 14.;
 const H: f32 = 56.;
 
 const SHORT_H: f32 = 44.;
-fn label_size(zoom: f32, compact: bool) -> Size<Pixels> {
-    size(px(W * zoom), px(if compact { SHORT_H } else { H } * zoom))
+fn label_size(zoom: f32, height: f32) -> Size<Pixels> {
+    size(px(W * zoom), px(height * zoom))
 }
 struct Card {
     text: Option<usize>,
@@ -70,7 +71,8 @@ struct Card {
     y: f32,
     color: u32,
     parent: Option<usize>,
-    /// Card height in pixels at 100% zoom: `H` for folders, `SHORT_H` otherwise.
+    /// Card height in pixels at 100% zoom: `H` for folders, `SHORT_H` otherwise,
+    /// `thumbs::CARD_H` for images while thumbnails are shown.
     height: f32,
     /// Ray, wedge and ring of the circular arrangement; `None` elsewhere.
     polar: Option<radial::Polar>,
@@ -84,7 +86,7 @@ fn layout(
     row: &mut f32,
     out: &mut Vec<Card>,
 ) -> f32 {
-    layout_preview(n, index, parent, row, out, None)
+    layout_preview(n, index, parent, row, out, None, false)
 }
 const ROW_GAP: f32 = 12.;
 // The cursor tracks the next visible top. Card coordinates use the 56px reference box.
@@ -101,9 +103,10 @@ fn layout_preview(
     row: &mut f32,
     out: &mut Vec<Card>,
     drag: Option<&order::Gesture>,
+    thumbnails: bool,
 ) -> f32 {
     let top = *row;
-    let height = if n.folder { H } else { SHORT_H };
+    let height = thumbs::card_height(n, thumbnails);
     let id = out.len();
     let color = index.first().map_or(ACCENT, |i| COLORS[i % COLORS.len()]);
     let x = index.len() as f32;
@@ -125,7 +128,7 @@ fn layout_preview(
             let child = &children[i];
             let mut key = index.clone();
             key.push(i);
-            let y = layout_preview(child, key, Some(id), row, out, drag);
+            let y = layout_preview(child, key, Some(id), row, out, drag, thumbnails);
             let (first, _) = range.unwrap_or((y, y));
             range = Some((first, y));
         }
@@ -202,6 +205,7 @@ impl Edit {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    Thumbnails,
     Inherit(Option<usize>),
     Search,
     SearchBody,
@@ -263,6 +267,7 @@ struct Manager {
     recording: bool,
     direction: Direction,
     scheme: scheme::Scheme,
+    thumbs: thumbs::Cache,
     bridge: Option<bridge::Bridge>,
     theme_slide: Option<Slide>,
     /// The item a ripple is playing on, and when it started.
@@ -597,7 +602,22 @@ impl Manager {
             self.schedule_save(cx);
         }
         let n = self.root.get(&self.selected);
+        self.thumbs.dismiss();
         match a {
+            Action::Thumbnails => {
+                let on = !self.thumbs.on;
+                workspace::save_thumbnails(on)?;
+                if on {
+                    self.thumbs.on = true;
+                } else {
+                    self.thumbs.clear();
+                    self.thumbs.on = false;
+                }
+                // A circle still where it was first placed is fitted again.
+                if self.offset == Point::default() {
+                    self.fit = true;
+                }
+            }
             Action::Search => self.open_search(w, cx),
             Action::SearchBody => {
                 if let Some(s) = &mut self.search {
@@ -827,7 +847,11 @@ impl Manager {
             ..
         } = reader::palette(self.dark);
         let primary = matches!(a, Action::Save | Action::Search)
-            || (matches!(a, Action::SearchBody) && self.search.as_ref().is_some_and(|s| s.body));
+            || (matches!(a, Action::SearchBody) && self.search.as_ref().is_some_and(|s| s.body))
+            || (matches!(a, Action::Thumbnails) && self.thumbs.on);
+        // The highlight shows the state; a tooltip would keep the one it was opened with.
+        let tip = matches!(a, Action::Thumbnails)
+            .then(|| (SharedString::from("圖片縮圖開關"), self.dark));
         let danger = (primary && matches!(self.editing, Some(Edit::Delete)))
             || matches!(a, Action::RemoveText(_));
         div()
@@ -835,6 +859,9 @@ impl Manager {
             .flex()
             .items_center()
             .justify_center()
+            .when_some(tip, |d, (text, dark)| {
+                d.tooltip(move |_, cx| cx.new(|_| Tip(text.clone(), dark)).into())
+            })
             .h(px(if self.editing.is_some() { 38. } else { 34. }))
             .px_3()
             .rounded(px(10.))
@@ -873,6 +900,14 @@ impl Manager {
                 },
                 |d| {
                     let glyph = match a {
+                        Action::Thumbnails => {
+                            return d.px_0().w(px(34.)).child(
+                                svg()
+                                    .data(icons::IMAGE)
+                                    .size(px(21.))
+                                    .text_color(rgb(if primary { 0xffffff } else { ink })),
+                            );
+                        }
                         Action::Page(i) | Action::Turn(i) => {
                             if i < 0 {
                                 icons::CHEVRON_LEFT
@@ -947,18 +982,14 @@ impl Manager {
         let reader::Palette { ink, canvas_bg, .. } = reader::palette(self.dark);
         let dark = self.dark;
         let z = self.zoom;
-        let center_x = self.map_width(w) / 2.;
         let (mut cards, pivot) = geometry;
         let tints = self.paint_colors(&mut cards);
         let stride = STRIDE;
-        let offset = self.offset + point(center_x - pivot * z, map_height(w) / 2. - px(H / 2. * z));
+        let offset = self.map_origin(pivot, w);
         let pos = |c: &Card| offset + point(px(c.x * stride * z), px(c.y * z));
         let radial = self.direction == Direction::Around;
-        let compact: Vec<_> = cards
-            .iter()
-            .map(|c| c.text.is_some() || !self.root.get(&c.index).folder)
-            .collect();
-        let height = |i: usize| if compact[i] { SHORT_H } else { H };
+        let heights: Vec<f32> = cards.iter().map(|c| c.height).collect();
+        let height = |i: usize| heights[i];
         let edges: Vec<_> = cards
             .iter()
             .enumerate()
@@ -979,9 +1010,7 @@ impl Manager {
                 .position(|c| c.text.is_none() && c.index == d.source)
         });
         let shapes = match (lifted, &self.sorting.active) {
-            (Some(id), Some(d)) if !cx.reduce_motion() => {
-                goo::shapes(&cards, id, d.trail.lag, &compact)
-            }
+            (Some(id), Some(d)) if !cx.reduce_motion() => goo::shapes(&cards, id, d.trail.lag),
             _ => Default::default(),
         };
         let glass = self.glass.clone();
@@ -991,10 +1020,9 @@ impl Manager {
             // The lifted liquid shape paints its own opaque, deforming backing.
             .filter(|(id, _)| Some(*id) != lifted || !shapes.contains_key(id))
             .map(|(i, c)| {
-                let note = compact[i];
                 Bounds::new(
-                    pos(c) + point(px(0.), px(if note { 6. * z } else { 0. })),
-                    label_size(z, note),
+                    pos(c) + point(px(0.), px((H - height(i)) * 0.5 * z)),
+                    label_size(z, height(i)),
                 )
             })
             .collect();
@@ -1063,6 +1091,7 @@ impl Manager {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, _| {
+                    this.thumbs.dismiss();
                     this.zoom_motion = None;
                     this.drag = Some(e.position)
                 }),
@@ -1092,6 +1121,7 @@ impl Manager {
                         px(SIDE + INSET + 1.) + this.map_width(w) / 2.,
                         w.viewport_size().height / 2.,
                     );
+                this.thumbs.dismiss();
                 this.queue_zoom(delta, anchor);
                 this.schedule_save(cx);
                 cx.notify();
@@ -1211,8 +1241,8 @@ impl Manager {
                         .absolute()
                         .left(p.x)
                         .top(p.y)
-                        .w(label_size(z, true).width)
-                        .h(label_size(z, true).height)
+                        .w(label_size(z, SHORT_H).width)
+                        .h(label_size(z, SHORT_H).height)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1285,11 +1315,12 @@ impl Manager {
             } else {
                 n.name()
             };
+            let pictured = !n.folder && c.height == thumbs::CARD_H;
             // Files share their row with the modified time; keep the extension visible.
             let shown = if n.folder {
                 full.clone()
             } else {
-                shorten(&full, 150., 15.)
+                shorten(&full, if pictured { 180. } else { 150. }, 15.)
             };
             let tip: SharedString = if n.folder {
                 full.clone().into()
@@ -1306,14 +1337,16 @@ impl Manager {
                 .size(px(27. * z))
                 .flex_shrink_0()
                 .text_color(rgb(color));
+            // Over a thumbnail the enlarged picture names the file instead.
+            let tooltip = !(pictured && self.thumbs.hover.as_ref() == Some(&n.path));
             map = map.child(
                 div()
                     .id(("node", id))
                     .absolute()
                     .left(p.x)
                     .top(p.y)
-                    .w(label_size(z, false).width)
-                    .h(label_size(z, compact[id]).height)
+                    .w(label_size(z, c.height).width)
+                    .h(label_size(z, c.height).height)
                     .flex_shrink_0()
                     .rounded(px(RADIUS * z))
                     .border_1()
@@ -1327,7 +1360,9 @@ impl Manager {
                         }])
                     })
                     .cursor_pointer()
-                    .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), dark)).into())
+                    .when(tooltip, |d| {
+                        d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone(), dark)).into())
+                    })
                     .when_else(
                         liquid.is_some(),
                         |d| d.border_color(rgba(0)),
@@ -1341,21 +1376,29 @@ impl Manager {
                     )
                     .flex()
                     .items_center()
-                    .px(px(12. * z))
+                    .px(px(if pictured { thumbs::PAD - 1. } else { 12. } * z))
                     .gap(px(10. * z))
-                    .child(icon)
+                    .map(|d| {
+                        if pictured {
+                            d.child(self.thumb_box(&c.index, &n.path, icon, cx))
+                        } else {
+                            d.child(icon)
+                        }
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .flex()
-                            .when(n.folder, |d| d.flex_col())
-                            .when(!n.folder, |d| d.items_center().gap(px(10. * z)))
+                            .when(n.folder || pictured, |d| d.flex_col())
+                            .when(!n.folder && !pictured, |d| {
+                                d.items_center().gap(px(10. * z))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
-                                    .when(!n.folder, |d| d.flex_1())
+                                    .when(!n.folder && !pictured, |d| d.flex_1())
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(15. * z))
@@ -1463,7 +1506,16 @@ impl Manager {
                 cx.reduce_motion(),
             ));
         }
-        map
+        let canvas = size(self.map_width(w), map_height(w));
+        map.children(self.thumb_overlays(canvas, cx.reduce_motion()))
+    }
+    /// Where the root card's reference box starts, in canvas pixels.
+    fn map_origin(&self, pivot: Pixels, w: &Window) -> Point<Pixels> {
+        self.offset
+            + point(
+                self.map_width(w) / 2. - pivot * self.zoom,
+                map_height(w) / 2. - px(H / 2. * self.zoom),
+            )
     }
 }
 /// Rough rendered width of `name` in pixels, enough to decide on shortening.
@@ -1778,6 +1830,7 @@ impl Render for Manager {
                 }
             }
         }
+        self.thumbs_frame(geometry.as_ref(), w, cx);
         let n = self.root.get(&self.selected);
         let pages = n
             .children
@@ -1882,6 +1935,7 @@ impl Render for Manager {
                                 .rounded_xl()
                                 .bg(rgb(surface))
                                 .child(btn("搜尋", Action::Search))
+                                .child(btn("圖片縮圖", Action::Thumbnails))
                                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(line)))
                                 .child(btn("−", Action::Zoom(-0.1)))
                                 .child(
@@ -2275,6 +2329,7 @@ fn main() -> io::Result<()> {
                     recording: false,
                     direction,
                     scheme: workspace::scheme(),
+                    thumbs: thumbs::Cache::new(workspace::thumbnails()),
                     bridge: None,
                     theme_slide: None,
                     spotlight: None,
@@ -2317,6 +2372,14 @@ fn main() -> io::Result<()> {
                 .detach();
                 manager.update(cx, |this, cx| {
                     this.listen(w, cx);
+                    // Back from another program: the pictures may have changed.
+                    cx.observe_window_activation(w, |this, w, cx| {
+                        if this.thumbs.on && w.is_window_active() {
+                            this.thumbs.stale();
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     cx.subscribe(
                         &this.input,
                         |this, _, event: &base::input::InputEvent, cx| {
@@ -2441,8 +2504,8 @@ fn panel_preserves_both_panes() {
 #[::core::prelude::v1::test]
 fn fixed_label_sizes_scale_with_canvas() {
     for z in [0.5, 1., 1.5, 2.] {
-        assert_eq!(label_size(z, false), size(px(320. * z), px(56. * z)));
-        assert_eq!(label_size(z, true), size(px(320. * z), px(44. * z)));
+        assert_eq!(label_size(z, H), size(px(320. * z), px(56. * z)));
+        assert_eq!(label_size(z, SHORT_H), size(px(320. * z), px(44. * z)));
     }
 }
 
@@ -2544,7 +2607,7 @@ fn mixed_rows_keep_visible_gap() {
             .collect(),
     );
     for direction in [Direction::Left, Direction::Right] {
-        let (cards, _) = direction.arrange(&root, px(600.));
+        let (cards, _) = direction.arrange(&root, px(600.), false);
         for (pair, types) in cards[1..].windows(2).zip(kinds.windows(2)) {
             let half = |folder: bool| if folder { H / 2. } else { SHORT_H / 2. };
             assert_eq!(pair[1].y - pair[0].y - half(types[0]) - half(types[1]), 12.);
@@ -2555,7 +2618,7 @@ fn mixed_rows_keep_visible_gap() {
         folder: false,
         ..Node::unloaded()
     }]);
-    let (cards, _) = Direction::Right.arrange(&root, px(600.));
+    let (cards, _) = Direction::Right.arrange(&root, px(600.), false);
     assert_eq!(cards[1].y, cards[2].y);
     assert_eq!(cards[3].y - cards[1].y, H + ROW_GAP);
 }
@@ -2693,16 +2756,16 @@ fn perf_circular_layout() {
     for (top, open) in [(12, 0), (40, 4), (400, 40), (1500, 0)] {
         let root = wide_tree(top, open);
         let t = Instant::now();
-        Direction::Around.arrange(&root, px(500.));
+        Direction::Around.arrange(&root, px(500.), false);
         let cold = t.elapsed().as_secs_f64() * 1000.;
         let t = Instant::now();
         let runs = 20;
         let mut count = 0;
         for _ in 0..runs {
-            count = Direction::Around.arrange(&root, px(500.)).0.len();
+            count = Direction::Around.arrange(&root, px(500.), false).0.len();
         }
         let each = t.elapsed().as_secs_f64() * 1000. / runs as f64;
-        let (mut cards, _) = Direction::Around.arrange(&root, px(500.));
+        let (mut cards, _) = Direction::Around.arrange(&root, px(500.), false);
         let mut glide = Glide::default();
         let t = Instant::now();
         for _ in 0..runs {

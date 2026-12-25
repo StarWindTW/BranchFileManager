@@ -257,7 +257,8 @@ fn hang(
             hh: h / 2.,
         });
     }
-    for _ in 0..600 {
+    // The bound only guards against a bug: a free spot always exists further out.
+    for _ in 0..20_000 {
         if rects.iter().all(|r| !clashes(r)) {
             break;
         }

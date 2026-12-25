@@ -138,6 +138,7 @@ impl Manager {
             eprintln!("工作區儲存失敗 {err}");
         }
         self.preview = None;
+        self.thumbs.clear();
         self.search = None;
         self.sorting = Default::default();
         self.spotlight = None;
@@ -316,6 +317,19 @@ pub fn save_direction(direction: Direction) -> io::Result<()> {
     let path = theme_path()?.with_file_name("direction");
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, serde_json::to_vec(&direction)?)
+}
+
+/// Whether image files show thumbnails on the map. Off unless switched on.
+pub fn thumbnails() -> bool {
+    theme_path()
+        .ok()
+        .and_then(|p| fs::read_to_string(p.with_file_name("thumbnails")).ok())
+        .is_some_and(|s| s == "true")
+}
+pub fn save_thumbnails(on: bool) -> io::Result<()> {
+    let path = theme_path()?.with_file_name("thumbnails");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, on.to_string())
 }
 
 fn scheme_path() -> io::Result<PathBuf> {

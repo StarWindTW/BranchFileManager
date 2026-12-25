@@ -11,6 +11,7 @@ pub const ADD: &[u8] = include_bytes!("../assets/material/add.svg");
 pub const REMOVE: &[u8] = include_bytes!("../assets/material/remove.svg");
 pub const CHECK: &[u8] = include_bytes!("../assets/material/check.svg");
 pub const FOLDER: &[u8] = include_bytes!("../assets/material/folder.svg");
+pub const IMAGE: &[u8] = include_bytes!("../assets/material/image.svg");
 
 pub fn folder_color(dark: bool) -> u32 {
     if dark { 0xffd54f } else { 0xe9a400 }
